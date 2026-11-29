@@ -36,6 +36,8 @@ pub struct DesktopCardItem {
     pub created_at: String,
     #[serde(default)]
     pub original_path: Option<String>,
+    #[serde(default)]
+    pub owned_shortcut: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -268,27 +270,14 @@ fn effective_target(item: &DesktopCardItem) -> &str {
     &item.target
 }
 
-fn desktop_source(path: &Path) -> bool {
-    let Ok(parent) = path
-        .parent()
-        .ok_or(())
-        .and_then(|parent| fs::canonicalize(parent).map_err(|_| ()))
-    else {
-        return false;
-    };
-    let mut desktops = Vec::new();
-    if let Some(desktop) = dirs::desktop_dir() {
-        desktops.push(desktop);
-    }
-    if let Some(public) = std::env::var_os("PUBLIC") {
-        desktops.push(PathBuf::from(public).join("Desktop"));
-    }
-    desktops
-        .iter()
-        .any(|desktop| fs::canonicalize(desktop).is_ok_and(|value| value == parent))
-}
-
 fn restore_managed(item: &DesktopCardItem) -> Result<(), String> {
+    if item.owned_shortcut {
+        let path = Path::new(&item.target);
+        if path.exists() {
+            fs::remove_file(path).map_err(|error| format!("无法删除卡片快捷方式：{error}"))?;
+        }
+        return Ok(());
+    }
     let Some(original) = item.original_path.as_deref() else {
         return Ok(());
     };
@@ -965,6 +954,7 @@ pub fn desktop_cards_add_items(
                 icon_path,
                 created_at: db::timestamp(),
                 original_path: None,
+                owned_shortcut: false,
             });
             added += 1;
         }
@@ -986,101 +976,73 @@ pub struct DropResult {
     errors: Vec<String>,
 }
 
-// Desktop files are stored alongside the Desktop folder, on the same volume. Non-desktop
-// paths remain references. Each item is committed independently to report partial failures.
+// New drops create card-owned shortcuts; existing managed files retain their recovery behavior.
+#[cfg(windows)]
+fn create_card_shortcut(source: &Path, destination: &Path) -> Result<(), String> {
+    use std::{io::Write, os::windows::process::CommandExt, process::{Command, Stdio}};
+    let script = r#"$ErrorActionPreference='Stop'; [Console]::InputEncoding=[Text.UTF8Encoding]::new($false); $v=ConvertFrom-Json ([Console]::In.ReadToEnd()); $s=New-Object -ComObject WScript.Shell; $l=$s.CreateShortcut($v.destination); $l.TargetPath=$v.source; $l.Save()"#;
+    let mut child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("无法创建快捷方式：{e}"))?;
+    let input = serde_json::json!({"source": source.to_string_lossy(), "destination": destination.to_string_lossy()});
+    child.stdin.take().ok_or("无法写入快捷方式参数")?.write_all(input.to_string().as_bytes()).map_err(|e| e.to_string())?;
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !output.status.success() || !destination.is_file() {
+        return Err(format!("无法创建快捷方式：{}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn create_card_shortcut(_source: &Path, _destination: &Path) -> Result<(), String> {
+    Err("创建快捷方式仅支持 Windows".into())
+}
+
 #[tauri::command]
 pub fn desktop_cards_drop_items(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     paths: Vec<String>,
+    remove_original_shortcuts: bool,
 ) -> Result<DropResult, String> {
     if paths.len() > MAX_ITEMS_PER_DROP {
         return Err(format!("一次最多添加 {MAX_ITEMS_PER_DROP} 个目标"));
     }
-    let mut result = DropResult {
-        added: 0,
-        errors: Vec::new(),
-    };
+    let mut result = DropResult { added: 0, errors: Vec::new() };
     for raw in paths {
-        let source = Path::new(&raw);
-        if !desktop_source(source) {
-            match desktop_cards_add_items(app.clone(), state.clone(), id.clone(), vec![raw.clone()])
-            {
-                Ok(n) => result.added += n,
-                Err(error) => result.errors.push(format!("{raw}：{error}")),
-            }
-            continue;
-        }
-        let process = || -> Result<(), String> {
-            let metadata =
-                fs::symlink_metadata(source).map_err(|e| format!("无法读取文件：{e}"))?;
-            if metadata.file_type().is_symlink() {
-                return Err("不支持移动符号链接".into());
-            }
-            let filename = source.file_name().ok_or("无效的文件名")?;
-            let root = source
-                .parent()
-                .and_then(Path::parent)
-                .ok_or("无法确定桌面目录")?
-                .join("Lumo-Hub-Desktop-Cards");
-            let folder = root.join(db::id());
+        let process = || -> Result<Option<String>, String> {
+            let source = Path::new(&raw);
+            let metadata = fs::symlink_metadata(source).map_err(|e| format!("无法读取文件：{e}"))?;
+            if metadata.file_type().is_symlink() { return Err("不支持符号链接".into()); }
+            let is_shortcut = source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url"));
+            let name = source.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let folder = desktop_card_storage_path()?.join(db::id());
             fs::create_dir_all(&folder).map_err(|e| format!("无法创建卡片文件目录：{e}"))?;
+            let filename = if is_shortcut { source.file_name().ok_or("无效的文件名")?.to_os_string() } else { format!("{name}.lnk").into() };
             let destination = folder.join(filename);
+            let created = if is_shortcut { fs::copy(source, &destination).map(|_| ()).map_err(|e| format!("无法复制快捷方式：{e}")) } else { create_card_shortcut(source, &destination) };
+            if let Err(error) = created { let _ = fs::remove_dir_all(&folder); return Err(error); }
             let data_dir = state.data_dir.lock().map_err(|_| "目录不可用")?.clone();
-            let name = source
-                .file_stem()
-                .unwrap_or(filename)
-                .to_string_lossy()
-                .into_owned();
-            let kind = if source.extension().is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("exe")
-            }) {
-                "app"
-            } else {
-                "file"
-            };
             let icon = commands::save_resource_icon(&data_dir, &raw).ok().flatten();
-            let _operation = state
-                .data_operation
-                .lock()
-                .map_err(|_| "数据操作状态不可用")?;
-            let mut cards = load(&data_dir)?;
-            let card = cards
-                .iter_mut()
-                .find(|card| card.id == id)
-                .ok_or("卡片不存在")?;
-            let previous = card.items.iter().position(|item| {
-                item.original_path.is_none() && item.target.eq_ignore_ascii_case(&raw)
+            let kind = if is_shortcut && source.extension().is_some_and(|e| e.eq_ignore_ascii_case("url")) { "file" } else if is_shortcut || source.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) { "app" } else { "file" };
+            let saved = with_cards(&state, |cards| {
+                let card = cards.iter_mut().find(|card| card.id == id).ok_or("卡片不存在")?;
+                if card.items.len() >= MAX_ITEMS_PER_CARD { return Err(format!("每张卡片最多容纳 {MAX_ITEMS_PER_CARD} 个条目")); }
+                card.items.push(DesktopCardItem { id: db::id(), name, target: destination.to_string_lossy().into_owned(), kind: kind.into(), icon_path: icon, created_at: db::timestamp(), original_path: None, owned_shortcut: true });
+                card.updated_at = db::timestamp();
+                Ok(())
             });
-            if previous.is_none() && card.items.len() >= MAX_ITEMS_PER_CARD {
-                return Err(format!("每张卡片最多容纳 {MAX_ITEMS_PER_CARD} 个条目"));
+            if let Err(error) = saved { let _ = fs::remove_dir_all(&folder); return Err(error); }
+            if is_shortcut && remove_original_shortcuts {
+                if let Err(error) = fs::remove_file(source) { return Ok(Some(format!("快捷方式已添加，但无法删除原文件：{error}"))); }
             }
-            let item = DesktopCardItem {
-                id: previous
-                    .map(|index| card.items[index].id.clone())
-                    .unwrap_or_else(db::id),
-                name,
-                target: destination.to_string_lossy().into_owned(),
-                kind: kind.into(),
-                icon_path: icon,
-                created_at: db::timestamp(),
-                original_path: Some(raw.clone()),
-            };
-            if let Some(index) = previous {
-                card.items[index] = item;
-            } else {
-                card.items.push(item);
-            }
-            card.updated_at = db::timestamp();
-            save(&data_dir, &cards)?;
-            // If the move fails or the process stops, effective_target still points to the original.
-            fs::rename(source, &destination)
-                .map_err(|e| format!("文件未移入卡片（原文件仍在桌面）：{e}"))?;
-            Ok(())
+            Ok(None)
         };
         match process() {
-            Ok(()) => result.added += 1,
+            Ok(warning) => { result.added += 1; if let Some(warning) = warning { result.errors.push(format!("{raw}：{warning}")); } },
             Err(error) => result.errors.push(format!("{raw}：{error}")),
         }
     }
@@ -1159,8 +1121,8 @@ pub fn desktop_cards_relocate_item(
             .iter_mut()
             .find(|item| item.id == item_id)
             .ok_or("条目不存在")?;
-        if item.original_path.is_some() {
-            return Err("这是移入卡片的文件，请先移回桌面后再重新添加".into());
+        if item.original_path.is_some() || item.owned_shortcut {
+            return Err("此条目由卡片管理，请移除后重新添加".into());
         }
         item.name = pending.name;
         item.target = pending.target;
@@ -1238,31 +1200,17 @@ pub fn desktop_cards_reveal_item(
 }
 
 #[tauri::command]
-pub fn desktop_cards_reveal_original(
-    state: State<'_, AppState>,
-    id: String,
-    item_id: String,
-) -> Result<(), String> {
-    let _operation = state
-        .data_operation
-        .lock()
-        .map_err(|_| "数据操作状态不可用")?;
-    let data_dir = state.data_dir.lock().map_err(|_| "目录不可用")?.clone();
-    let cards = load(&data_dir)?;
-    let item = cards
-        .iter()
-        .find(|card| card.id == id)
-        .and_then(|card| card.items.iter().find(|item| item.id == item_id))
-        .ok_or("条目不存在")?;
-    let target = item
-        .original_path
-        .as_deref()
-        .ok_or("此条目没有原桌面位置")?;
-    if !Path::new(target).exists() {
-        return Err("原位置不存在，请检查文件是否已移动".into());
-    }
-    tauri_plugin_opener::reveal_item_in_dir(target)
-        .map_err(|error| format!("无法打开原位置：{error}"))
+pub fn desktop_cards_target_at(app: AppHandle, id: String, x: i32, y: i32) -> Option<String> {
+    app.webview_windows().into_iter().find_map(|(label, window)| {
+        let card_id = label.strip_prefix("desktop-card-")?;
+        if card_id == id || !window.is_visible().unwrap_or(false) { return None; }
+        let position = window.outer_position().ok()?;
+        let size = window.outer_size().ok()?;
+        if i64::from(x) >= i64::from(position.x) && i64::from(x) < i64::from(position.x) + i64::from(size.width)
+            && i64::from(y) >= i64::from(position.y) && i64::from(y) < i64::from(position.y) + i64::from(size.height) {
+            Some(card_id.to_string())
+        } else { None }
+    })
 }
 
 #[tauri::command]
@@ -1540,6 +1488,9 @@ pub async fn sync_windows(app: &AppHandle) -> Result<(), String> {
                 card.x = x;
                 card.y = y;
                 card.updated_at = db::timestamp();
+                if let Some(window) = app.get_webview_window(&window_label(&card.id)) {
+                    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+                }
                 changed = true;
             }
         }
@@ -1621,11 +1572,13 @@ async fn ensure_window(app: &AppHandle, card: &DesktopCard) -> Result<(), String
                 (card.x, card.y)
             };
             // 仅在新建时应用存储的几何信息，避免覆盖用户正在进行的拖动。
-            let scale = app
-                .get_webview_window("main")
-                .and_then(|main| main.current_monitor().ok().flatten())
-                .map(|monitor| monitor.scale_factor())
-                .unwrap_or(1.0);
+            let scale = monitors.iter().find(|monitor| {
+                let area = monitor.work_area();
+                x as i64 >= area.position.x as i64
+                    && (x as i64) < area.position.x as i64 + area.size.width as i64
+                    && y as i64 >= area.position.y as i64
+                    && (y as i64) < area.position.y as i64 + area.size.height as i64
+            }).map(|monitor| monitor.scale_factor()).unwrap_or(1.0);
             // 以可见状态创建窗口：隐藏窗口上 WebView2 可能延迟初始化拖放子窗口。
             let window = tauri::WebviewWindowBuilder::new(
                 app,
@@ -1660,6 +1613,7 @@ async fn ensure_window(app: &AppHandle, card: &DesktopCard) -> Result<(), String
                     (card.height as f64 / scale).clamp(120.0, 800.0),
                 ))
                 .map_err(|error| error.to_string())?;
+            install_card_snap(&window);
             window
         }
     };
@@ -1675,6 +1629,60 @@ async fn ensure_window(app: &AppHandle, card: &DesktopCard) -> Result<(), String
         card_drop_target::register(&window.app_handle(), &label, raw_hwnd.0 as isize);
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn install_card_snap(_: &tauri::WebviewWindow) {}
+
+#[cfg(windows)]
+fn install_card_snap(window: &tauri::WebviewWindow) {
+    use tauri::Manager;
+    use windows_sys::Win32::{Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM}, UI::{Input::KeyboardAndMouse::GetAsyncKeyState, Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass}, WindowsAndMessaging::{GetWindowRect, WM_DISPLAYCHANGE, WM_EXITSIZEMOVE, WM_MOVING, WM_NCDESTROY}}};
+    struct SnapState { app: AppHandle, label: String }
+    unsafe extern "system" fn callback(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, data: usize) -> LRESULT {
+        let state = &*(data as *const SnapState);
+        if msg == WM_MOVING && lp != 0 {
+            let rect = &mut *(lp as *mut RECT);
+            let mut best_x: Option<(i32, &'static str)> = None;
+            let mut best_y: Option<(i32, &'static str)> = None;
+            if GetAsyncKeyState(0x12) < 0 {
+                let threshold = 10;
+                for (label, other) in state.app.webview_windows() {
+                    if label == state.label || !label.starts_with("desktop-card-") || !other.is_visible().unwrap_or(false) { continue; }
+                    let Ok(other_hwnd) = other.hwnd() else { continue; };
+                    let mut other_rect: RECT = std::mem::zeroed();
+                    if GetWindowRect(other_hwnd.0 as HWND, &mut other_rect) == 0 { continue; }
+                    for (delta, edge) in [(other_rect.left-rect.left,"left"),(other_rect.right-rect.right,"right"),(other_rect.left-rect.right,"right"),(other_rect.right-rect.left,"left")] {
+                        if delta.abs() <= threshold && best_x.map_or(true, |best| delta.abs() < best.0.abs()) { best_x = Some((delta,edge)); }
+                    }
+                    for (delta, edge) in [(other_rect.top-rect.top,"top"),(other_rect.bottom-rect.bottom,"bottom"),(other_rect.top-rect.bottom,"bottom"),(other_rect.bottom-rect.top,"top")] {
+                        if delta.abs() <= threshold && best_y.map_or(true, |best| delta.abs() < best.0.abs()) { best_y = Some((delta,edge)); }
+                    }
+                }
+            }
+            if let Some((d,_)) = best_x { rect.left += d; rect.right += d; }
+            if let Some((d,_)) = best_y { rect.top += d; rect.bottom += d; }
+            if let Some(window) = state.app.get_webview_window(&state.label) { let _ = window.emit("lumo-card-snap", serde_json::json!({"x":best_x.map(|x| x.1),"y":best_y.map(|y| y.1)})); }
+        } else if msg == WM_DISPLAYCHANGE {
+            let app = state.app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = sync_windows(&app).await { let _ = app.emit("lumo-cards-error", error); }
+            });
+        } else if msg == WM_EXITSIZEMOVE {
+            if let Some(window) = state.app.get_webview_window(&state.label) { let _ = window.emit("lumo-card-snap", serde_json::json!({"x":null,"y":null})); }
+        } else if msg == WM_NCDESTROY {
+            RemoveWindowSubclass(hwnd, Some(callback), id);
+            drop(Box::from_raw(data as *mut SnapState));
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+    let Ok(hwnd) = window.hwnd() else { return; };
+    let hwnd = hwnd.0 as isize;
+    let state = Box::new(SnapState { app: window.app_handle().clone(), label: window.label().to_owned() });
+    let _ = window.run_on_main_thread(move || unsafe {
+        let state = Box::into_raw(state);
+        if SetWindowSubclass(hwnd as HWND, Some(callback), 1, state as usize) == 0 { drop(Box::from_raw(state)); }
+    });
 }
 
 #[cfg(not(windows))]
@@ -1934,6 +1942,24 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn card_shortcut_points_to_original_and_removal_preserves_it() {
+        let folder = Folder::new();
+        let source = folder.0.join("原文件.txt");
+        let shortcut = folder.0.join("卡片入口.lnk");
+        fs::write(&source, "内容").unwrap();
+        create_card_shortcut(&source, &shortcut).unwrap();
+        let links = app_scan::resolve_shortcuts(&[shortcut.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(app_scan::path_key(&links[&app_scan::path_key(&shortcut.to_string_lossy())].target), app_scan::path_key(&source.to_string_lossy()));
+        let mut item = sample_card("test").items.remove(0);
+        item.target = shortcut.to_string_lossy().into_owned();
+        item.owned_shortcut = true;
+        restore_managed(&item).unwrap();
+        assert!(!shortcut.exists());
+        assert_eq!(fs::read_to_string(source).unwrap(), "内容");
+    }
+
     #[test]
     fn free_position_avoids_overlap_and_reports_full_area() {
         let area = CardRect { x: 0, y: 0, width: 600, height: 400 };
@@ -1957,6 +1983,7 @@ mod tests {
                 icon_path: Some("icons/a.png".into()),
                 created_at: "2026-11-22T00:00:00Z".into(),
                 original_path: None,
+                owned_shortcut: false,
             }],
             x: 800,
             y: 120,

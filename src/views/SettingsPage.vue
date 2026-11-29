@@ -82,7 +82,11 @@ async function selectSection(id: string) {
   }
 }
 const props = defineProps<{
-  request?: { section: 'about' | 'home'; checkUpdate: boolean; id: number } | null;
+  request?: {
+    section: 'about' | 'home' | 'desktop-cards';
+    checkUpdate: boolean;
+    id: number;
+  } | null;
 }>();
 const aboutPage = ref<InstanceType<typeof AboutPage> | null>(null);
 watch(

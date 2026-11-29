@@ -149,8 +149,12 @@ export const api = {
   deleteDesktopCard: (id: string) => invoke<void>('desktop_cards_delete', { id }),
   addDesktopCardItems: (id: string, paths: string[]) =>
     invoke<number>('desktop_cards_add_items', { id, paths }),
-  dropDesktopCardItems: (id: string, paths: string[]) =>
-    invoke<{ added: number; errors: string[] }>('desktop_cards_drop_items', { id, paths }),
+  dropDesktopCardItems: (id: string, paths: string[], removeOriginalShortcuts: boolean) =>
+    invoke<{ added: number; errors: string[] }>('desktop_cards_drop_items', {
+      id,
+      paths,
+      removeOriginalShortcuts,
+    }),
   removeDesktopCardItem: (id: string, itemId: string) =>
     invoke<void>('desktop_cards_remove_item', { id, itemId }),
   relocateDesktopCardItem: (id: string, itemId: string, path: string) =>
@@ -159,8 +163,8 @@ export const api = {
     invoke<void>('desktop_cards_open_item', { id, itemId }),
   revealDesktopCardItem: (id: string, itemId: string) =>
     invoke<void>('desktop_cards_reveal_item', { id, itemId }),
-  revealDesktopCardOriginal: (id: string, itemId: string) =>
-    invoke<void>('desktop_cards_reveal_original', { id, itemId }),
+  desktopCardTargetAt: (id: string, x: number, y: number) =>
+    invoke<string | null>('desktop_cards_target_at', { id, x, y }),
   moveDesktopCardItems: (id: string, itemIds: string[], destinationId: string, beforeId?: string) =>
     invoke<void>('desktop_cards_move_items', {
       id,

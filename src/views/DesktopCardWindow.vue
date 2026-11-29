@@ -4,12 +4,13 @@ import type { ComponentPublicInstance } from 'vue';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { LogicalSize, PhysicalPosition } from '@tauri-apps/api/dpi';
-import { open } from '@tauri-apps/plugin-dialog';
+import { ask, open } from '@tauri-apps/plugin-dialog';
 import {
   AppWindow,
   Ellipsis,
   FileText,
   Globe,
+  LayoutGrid,
   Lock,
   LockOpen,
   Pencil,
@@ -49,6 +50,7 @@ const cardId = new URLSearchParams(location.search).get('desktop-card') ?? '';
 const card = ref<DesktopCard | null>(null);
 const allCards = ref<DesktopCard[]>([]);
 const dropHint = ref(false);
+const snapGuide = ref<{ x: string | null; y: string | null }>({ x: null, y: null });
 const error = useToastMessage();
 const removers: (() => void)[] = [];
 let disposed = false;
@@ -68,7 +70,6 @@ const autoFit = ref(true);
 const adaptiveHeight = ref(true);
 const itemView = ref<'grid' | 'list'>('grid');
 const itemIconSize = ref<DesktopCardIconSize>('medium');
-const showItemNames = ref(true);
 const expanded = ref(false);
 let collapseTimer: ReturnType<typeof setTimeout> | undefined;
 let pointerInside = false;
@@ -77,13 +78,13 @@ const sectionRef = ref<HTMLElement | null>(null);
 const gridRef = ref<HTMLElement | null>(null);
 let fitTimer: ReturnType<typeof setTimeout> | undefined;
 
+const previewItems = ref<DesktopCardItem[] | null>(null);
 const filteredItems = computed<DesktopCardItem[]>(() => {
-  const items = card.value?.items ?? [];
+  const items = previewItems.value ?? card.value?.items ?? [];
   const query = searchQuery.value.trim().toLowerCase();
   if (!query) return items;
-  return items.filter(
-    (item) => item.name.toLowerCase().includes(query) || item.target.toLowerCase().includes(query),
-  );
+  // 只按名称搜索；匹配 target 路径会让不含关键词的条目（如路径里带 op 的 Kimi Code）意外命中。
+  return items.filter((item) => item.name.toLowerCase().includes(query));
 });
 
 const opacityClass = computed(() => {
@@ -284,20 +285,32 @@ function scheduleGeometrySave() {
 async function dropFiles(paths: string[]) {
   if (!card.value) return;
   try {
-    const result = await api.dropDesktopCardItems(card.value.id, paths);
+    const shortcuts = paths.filter((path) => /\.(lnk|url)$/i.test(path));
+    const removeOriginal =
+      shortcuts.length > 0 &&
+      (await ask(
+        `将 ${shortcuts.length} 个快捷方式复制到桌面卡片目录后，是否删除原快捷方式？\n选择“否”会保留原快捷方式。程序和文件本体不会删除。`,
+        {
+          title: '添加快捷方式',
+          kind: 'warning',
+          okLabel: '删除原快捷方式',
+          cancelLabel: '保留原快捷方式',
+        },
+      ));
+    const result = await api.dropDesktopCardItems(card.value.id, paths, removeOriginal);
     await loadCard();
     if (result.errors.length)
-      error.value = `已处理 ${result.added} 个，失败 ${result.errors.length} 个：\n${result.errors.join('\n')}`;
+      error.value = `已添加 ${result.added} 个，部分项目需要注意：\n${result.errors.join('\n')}`;
   } catch (e) {
     if (!disposed) error.value = String(e);
   }
 }
 
-async function addFilesToCard() {
+async function addFilesToCard(directory = false) {
   if (!card.value) return;
   try {
     await setInteractive(true);
-    const paths = await open({ multiple: true });
+    const paths = await open({ multiple: !directory, directory });
     if (!paths) return;
     await api.addDesktopCardItems(card.value.id, Array.isArray(paths) ? paths : [paths]);
     await loadCard();
@@ -324,13 +337,6 @@ async function revealItem(item: DesktopCardItem) {
     error.value = String(e);
   }
 }
-async function revealOriginal(item: DesktopCardItem) {
-  try {
-    await api.revealDesktopCardOriginal(cardId, item.id);
-  } catch (e) {
-    error.value = String(e);
-  }
-}
 async function copyItem(item: DesktopCardItem) {
   try {
     await navigator.clipboard.writeText(item.target);
@@ -344,6 +350,165 @@ async function moveItem(item: DesktopCardItem, destination: string, before?: str
     await loadCard();
   } catch (e) {
     error.value = `移动失败：${String(e)}`;
+  }
+}
+
+const itemDrag = ref<{ itemId: string } | null>(null);
+const itemDropTarget = ref<{ id: string; after: boolean } | null>(null);
+const undoMove = ref<{ itemId: string; destinationId: string; beforeId?: string } | null>(null);
+let itemPointer: {
+  id: string;
+  pointer: number;
+  x: number;
+  y: number;
+  element: HTMLElement;
+  ghost: HTMLElement | null;
+  offsetX: number;
+  offsetY: number;
+} | null = null;
+function startItemPress(item: DesktopCardItem, event: PointerEvent) {
+  if (event.button !== 0 || searchQuery.value.trim()) return;
+  const element = event.currentTarget as HTMLElement;
+  itemPointer = {
+    id: item.id,
+    pointer: event.pointerId,
+    x: event.clientX,
+    y: event.clientY,
+    element: gridRef.value ?? element,
+    ghost: null,
+    offsetX: event.clientX - element.getBoundingClientRect().left,
+    offsetY: event.clientY - element.getBoundingClientRect().top,
+  };
+  itemPointer.element.setPointerCapture(event.pointerId);
+}
+function moveItemPointer(event: PointerEvent) {
+  const drag = itemPointer;
+  if (!drag || event.pointerId !== drag.pointer) return;
+  if (!itemDrag.value && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
+  event.preventDefault();
+  if (!itemDrag.value) {
+    itemDrag.value = { itemId: drag.id };
+    previewItems.value = [...(card.value?.items ?? [])];
+    const source = document.querySelector<HTMLElement>(`[data-card-item="${CSS.escape(drag.id)}"]`);
+    if (source) {
+      const rect = source.getBoundingClientRect();
+      drag.ghost = source.cloneNode(true) as HTMLElement;
+      Object.assign(drag.ghost.style, {
+        position: 'fixed',
+        left: '0',
+        top: '0',
+        width: `${rect.width}px`,
+        height: `${rect.height}px`,
+        pointerEvents: 'none',
+        zIndex: '9999',
+        opacity: '0.9',
+        background: 'var(--card)',
+        boxShadow: '0 8px 24px #0003',
+      });
+      document.body.appendChild(drag.ghost);
+    }
+  }
+  if (drag.ghost)
+    drag.ghost.style.transform = `translate(${event.clientX - drag.offsetX}px, ${event.clientY - drag.offsetY}px)`;
+  const grid = gridRef.value;
+  if (grid) {
+    const bounds = grid.getBoundingClientRect();
+    if (event.clientY < bounds.top + 28) grid.scrollTop -= 12;
+    else if (event.clientY > bounds.bottom - 28) grid.scrollTop += 12;
+  }
+  const target = document
+    .elementFromPoint(event.clientX, event.clientY)
+    ?.closest<HTMLElement>('[data-card-item]');
+  if (!target || target.dataset.cardItem === drag.id || !target.dataset.cardItem) {
+    itemDropTarget.value = null;
+    return;
+  }
+  const rect = target.getBoundingClientRect();
+  const after =
+    itemView.value === 'list'
+      ? event.clientY > rect.top + rect.height / 2
+      : event.clientX > rect.left + rect.width / 2;
+  itemDropTarget.value = { id: target.dataset.cardItem, after };
+  const items = [...(previewItems.value ?? [])];
+  const from = items.findIndex((item) => item.id === drag.id);
+  const moving = items.splice(from, 1)[0];
+  const index = items.findIndex((item) => item.id === target.dataset.cardItem);
+  if (moving && index >= 0) {
+    items.splice(index + (after ? 1 : 0), 0, moving);
+    previewItems.value = items;
+  }
+}
+async function endItemPointer(event: PointerEvent) {
+  const drag = itemPointer;
+  if (!drag || event.pointerId !== drag.pointer) return;
+  const order = previewItems.value?.map((item) => item.id);
+  const original = card.value?.items.map((item) => item.id) ?? [];
+  const x = Math.round(lastGeometry.x + event.clientX * (window.devicePixelRatio || 1));
+  const y = Math.round(lastGeometry.y + event.clientY * (window.devicePixelRatio || 1));
+  const moving = itemDrag.value !== null;
+  itemPointer = null;
+  if (drag.element.hasPointerCapture(drag.pointer))
+    drag.element.releasePointerCapture(drag.pointer);
+  drag.ghost?.remove();
+  itemDrag.value = null;
+  itemDropTarget.value = null;
+  const destination =
+    event.type !== 'pointercancel' && moving
+      ? await api.desktopCardTargetAt(cardId, x, y).catch(() => null)
+      : null;
+  if (destination) {
+    previewItems.value = null;
+    const beforeId = original[original.indexOf(drag.id) + 1];
+    void api
+      .moveDesktopCardItems(cardId, [drag.id], destination)
+      .then(async () => {
+        undoMove.value = { itemId: drag.id, destinationId: destination, beforeId };
+        await loadCard();
+      })
+      .catch((e) => {
+        error.value = `移动失败：${String(e)}`;
+      });
+    return;
+  }
+  if (
+    event.type === 'pointercancel' ||
+    !order ||
+    order.every((id, index) => id === original[index])
+  ) {
+    previewItems.value = null;
+    return;
+  }
+  void api
+    .reorderDesktopCardItems(cardId, order)
+    .then(async () => {
+      undoMove.value = null;
+      await loadCard();
+    })
+    .catch((e) => {
+      error.value = `排序失败：${String(e)}`;
+    })
+    .finally(() => {
+      previewItems.value = null;
+    });
+}
+
+async function undoItemMove() {
+  const move = undoMove.value;
+  if (!move) return;
+  try {
+    await api.moveDesktopCardItems(move.destinationId, [move.itemId], cardId, move.beforeId);
+    undoMove.value = null;
+    await loadCard();
+  } catch (e) {
+    error.value = `撤销移动失败：${String(e)}`;
+  }
+}
+
+async function openCardSettings() {
+  try {
+    await api.openMainPage('settings', 'desktop-cards');
+  } catch (e) {
+    if (!disposed) error.value = String(e);
   }
 }
 
@@ -464,7 +629,6 @@ async function refreshSettings() {
     adaptiveHeight.value = nextAdaptiveHeight;
     itemView.value = next.desktop_cards?.item_view === 'list' ? 'list' : 'grid';
     itemIconSize.value = next.desktop_cards?.item_icon_size ?? 'medium';
-    showItemNames.value = next.desktop_cards?.show_item_names !== false;
     if (autoFitChanged || !nextAutoFit) expanded.value = !nextAutoFit;
     if (!nextAutoFit && !nextAdaptiveHeight) void restoreManualSize();
     applySettings(settings);
@@ -524,6 +688,14 @@ onMounted(async () => {
       return;
     }
     removers.push(moved, resized, changed, themeChanged, dropListener, focusListener);
+    const removeSnap = await listen<{ x: string | null; y: string | null }>(
+      'lumo-card-snap',
+      (event) => {
+        snapGuide.value = event.payload;
+      },
+    );
+    if (disposed) removeSnap();
+    else removers.push(removeSnap);
   } catch (e) {
     if (!disposed) error.value = String(e);
   }
@@ -545,6 +717,9 @@ onUnmounted(() => {
   if (geometryTimer) clearTimeout(geometryTimer);
   if (fitTimer) clearTimeout(fitTimer);
   if (collapseTimer) clearTimeout(collapseTimer);
+  itemPointer?.ghost?.remove();
+  itemDrag.value = null;
+  itemDropTarget.value = null;
   removers.forEach((remove) => remove());
 });
 </script>
@@ -566,7 +741,8 @@ onUnmounted(() => {
         >
           <header
             ref="headerRef"
-            class="flex h-12 shrink-0 select-none items-center gap-1.5 border-b border-border/60 px-4"
+            class="flex h-12 shrink-0 select-none items-center gap-1.5 px-4"
+            :class="{ 'border-b border-border/60': !autoFit || expanded }"
             @pointerenter="expandCard"
             @pointerdown="startDrag"
           >
@@ -649,10 +825,11 @@ onUnmounted(() => {
                   <DropdownMenuItem @click="resetPosition"
                     ><RotateCcw data-icon="inline-start" />重置位置</DropdownMenuItem
                   >
+                  <DropdownMenuItem @click="openCardSettings"
+                    ><LayoutGrid data-icon="inline-start" />打开设置</DropdownMenuItem
+                  >
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    class="text-destructive focus:text-destructive"
-                    @click="deleteOpen = true"
+                  <DropdownMenuItem variant="destructive" @click="deleteOpen = true"
                     ><Trash2 data-icon="inline-start" />删除卡片</DropdownMenuItem
                   >
                 </DropdownMenuContent>
@@ -660,13 +837,19 @@ onUnmounted(() => {
             </template>
           </header>
           <div v-show="!autoFit || expanded" class="min-h-0 flex-1 overflow-hidden p-2.5">
-            <p
+            <div
               v-if="!card.items.length"
               class="flex h-full flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border/70 p-4 text-center text-sm text-muted-foreground"
             >
               将桌面文件拖到这里
               <span class="text-xs">桌面文件会移入卡片；其他位置的文件保留原位</span>
-            </p>
+              <div class="flex gap-2">
+                <Button variant="outline" size="sm" @click="addFilesToCard(false)">添加文件</Button>
+                <Button variant="outline" size="sm" @click="addFilesToCard(true)"
+                  >添加文件夹</Button
+                >
+              </div>
+            </div>
             <template v-else-if="!filteredItems.length">
               <p class="flex h-full items-center justify-center text-sm text-muted-foreground">
                 没有匹配「{{ searchQuery.trim() }}」的条目
@@ -677,120 +860,142 @@ onUnmounted(() => {
               ref="gridRef"
               :class="itemGridClass"
               class="grid max-h-full content-start overflow-y-auto p-1"
+              @pointermove="moveItemPointer"
+              @pointerup="endItemPointer"
+              @pointercancel="endItemPointer"
             >
-              <ContextMenu v-for="item in filteredItems" :key="item.id">
-                <ContextMenuTrigger as-child>
-                  <div
-                    class="group relative flex min-w-0 items-center gap-1 rounded-lg border border-transparent p-2 transition-colors hover:border-border hover:bg-accent"
-                    :class="itemView === 'list' ? 'flex-row' : 'flex-col'"
-                  >
-                    <button
-                      class="flex min-w-0 w-full items-center gap-1"
-                      :class="itemView === 'list' ? 'flex-row text-left' : 'flex-col'"
-                      :aria-label="item.name"
-                      :title="item.target"
-                      @click="openItem(item)"
-                    >
-                      <img
-                        v-if="item.icon_data"
-                        :src="item.icon_data"
-                        alt=""
-                        :class="itemIconClass"
-                        class="shrink-0 rounded object-contain"
-                      />
-                      <AppWindow
-                        v-else-if="item.kind === 'app'"
-                        :class="itemIconClass"
-                        class="shrink-0 text-muted-foreground"
-                      />
-                      <Globe
-                        v-else-if="item.kind === 'web'"
-                        :class="itemIconClass"
-                        class="shrink-0 text-muted-foreground"
-                      />
-                      <FileText
-                        v-else
-                        :class="itemIconClass"
-                        class="shrink-0 text-muted-foreground"
-                      />
-                      <span
-                        v-if="showItemNames"
-                        class="min-w-0 w-full truncate text-xs"
-                        :class="itemView === 'list' ? 'text-left' : 'text-center'"
-                        >{{ item.name }}</span
-                      >
-                      <span v-if="item.missing" class="text-xs text-destructive">文件不存在</span>
-                      <span
-                        v-if="item.recovery_state === 'conflict'"
-                        class="text-xs text-destructive"
-                        >原位置存在同名文件</span
-                      >
-                      <span
-                        v-else-if="item.recovery_state === 'missing'"
-                        class="text-xs text-destructive"
-                        >卡片文件与原位置都未找到</span
-                      >
-                    </button>
+              <TransitionGroup name="card-items" tag="div" class="contents">
+                <ContextMenu v-for="item in filteredItems" :key="item.id">
+                  <ContextMenuTrigger as-child>
                     <div
-                      v-if="item.missing && !item.managed"
-                      class="flex flex-wrap justify-center gap-1 text-xs text-primary"
+                      class="group relative flex min-w-0 select-none items-center gap-1 rounded-lg border border-transparent p-2 transition-colors hover:border-border hover:bg-accent"
+                      :class="[
+                        itemView === 'list' ? 'flex-row' : 'flex-col',
+                        itemDrag?.itemId === item.id ? 'opacity-40' : '',
+                        itemDropTarget?.id === item.id && itemDrag?.itemId !== item.id
+                          ? itemDropTarget.after
+                            ? 'border-r-2 border-r-primary'
+                            : 'border-l-2 border-l-primary'
+                          : '',
+                      ]"
+                      :data-card-item="item.id"
+                      @pointerdown="startItemPress(item, $event)"
+                      @dragstart.prevent
                     >
-                      <button @click="relocateItem(item, false)">选择文件</button>
-                      <button @click="relocateItem(item, true)">选择文件夹</button>
-                    </div>
-                  </div>
-                </ContextMenuTrigger>
-                <ContextMenuContent>
-                  <ContextMenuItem @select="openItem(item)">打开</ContextMenuItem>
-                  <ContextMenuItem
-                    :disabled="item.kind === 'web' || item.missing"
-                    @select="revealItem(item)"
-                    >打开所在位置</ContextMenuItem
-                  >
-                  <ContextMenuItem @select="copyItem(item)">复制路径</ContextMenuItem>
-                  <ContextMenuItem v-if="item.original_path" @select="revealOriginal(item)"
-                    >查看原桌面位置</ContextMenuItem
-                  >
-                  <ContextMenuItem
-                    :disabled="card.items[0]?.id === item.id"
-                    @select="
-                      moveItem(
-                        item,
-                        cardId,
-                        card.items[card.items.findIndex((entry) => entry.id === item.id) - 1]?.id,
-                      )
-                    "
-                    >向前移动</ContextMenuItem
-                  >
-                  <ContextMenuItem
-                    :disabled="card.items[card.items.length - 1]?.id === item.id"
-                    @select="
-                      moveItem(
-                        item,
-                        cardId,
-                        card.items[card.items.findIndex((entry) => entry.id === item.id) + 2]?.id,
-                      )
-                    "
-                    >向后移动</ContextMenuItem
-                  >
-                  <ContextMenuSub v-if="allCards.length > 1">
-                    <ContextMenuSubTrigger>移动到其他卡片</ContextMenuSubTrigger>
-                    <ContextMenuSubContent>
-                      <ContextMenuItem
-                        v-for="destination in allCards.filter((entry) => entry.id !== cardId)"
-                        :key="destination.id"
-                        @select="moveItem(item, destination.id)"
-                        >{{ destination.title }}</ContextMenuItem
+                      <button
+                        class="flex min-w-0 w-full items-center gap-1"
+                        :class="itemView === 'list' ? 'flex-row text-left' : 'flex-col'"
+                        :aria-label="item.name"
+                        @dblclick="openItem(item)"
+                        @keydown.enter.prevent="openItem(item)"
                       >
-                    </ContextMenuSubContent>
-                  </ContextMenuSub>
-                  <ContextMenuItem @select="removeItem(item)">{{
-                    item.managed ? '移回原位置' : '移除条目'
-                  }}</ContextMenuItem>
-                </ContextMenuContent>
-              </ContextMenu>
+                        <img
+                          v-if="item.icon_data"
+                          draggable="false"
+                          :src="item.icon_data"
+                          alt=""
+                          :class="itemIconClass"
+                          class="shrink-0 rounded object-contain"
+                        />
+                        <AppWindow
+                          v-else-if="item.kind === 'app'"
+                          :class="itemIconClass"
+                          class="shrink-0 text-muted-foreground"
+                        />
+                        <Globe
+                          v-else-if="item.kind === 'web'"
+                          :class="itemIconClass"
+                          class="shrink-0 text-muted-foreground"
+                        />
+                        <FileText
+                          v-else
+                          :class="itemIconClass"
+                          class="shrink-0 text-muted-foreground"
+                        />
+                        <span
+                          class="min-w-0 w-full truncate text-xs"
+                          :class="itemView === 'list' ? 'text-left' : 'text-center'"
+                          :title="item.name"
+                          >{{ item.name }}</span
+                        >
+                        <span v-if="item.missing" class="text-xs text-destructive">文件不存在</span>
+                        <span
+                          v-if="item.recovery_state === 'conflict'"
+                          class="text-xs text-destructive"
+                          >原位置存在同名文件</span
+                        >
+                        <span
+                          v-else-if="item.recovery_state === 'missing'"
+                          class="text-xs text-destructive"
+                          >卡片文件与原位置都未找到</span
+                        >
+                      </button>
+                      <div
+                        v-if="item.missing && !item.managed"
+                        class="flex flex-wrap justify-center gap-1 text-xs text-primary"
+                      >
+                        <button @click="relocateItem(item, false)">选择文件</button>
+                        <button @click="relocateItem(item, true)">选择文件夹</button>
+                      </div>
+                    </div>
+                  </ContextMenuTrigger>
+                  <ContextMenuContent>
+                    <ContextMenuItem @select="openItem(item)">打开</ContextMenuItem>
+                    <ContextMenuItem
+                      :disabled="item.kind === 'web' || item.missing"
+                      @select="revealItem(item)"
+                      >打开所在位置</ContextMenuItem
+                    >
+                    <ContextMenuItem @select="copyItem(item)">复制路径</ContextMenuItem>
+                    <ContextMenuItem
+                      :disabled="card.items[0]?.id === item.id"
+                      @select="
+                        moveItem(
+                          item,
+                          cardId,
+                          card.items[card.items.findIndex((entry) => entry.id === item.id) - 1]?.id,
+                        )
+                      "
+                      >向前移动</ContextMenuItem
+                    >
+                    <ContextMenuItem
+                      :disabled="card.items[card.items.length - 1]?.id === item.id"
+                      @select="
+                        moveItem(
+                          item,
+                          cardId,
+                          card.items[card.items.findIndex((entry) => entry.id === item.id) + 2]?.id,
+                        )
+                      "
+                      >向后移动</ContextMenuItem
+                    >
+                    <ContextMenuSub v-if="allCards.length > 1">
+                      <ContextMenuSubTrigger>移动到其他卡片</ContextMenuSubTrigger>
+                      <ContextMenuSubContent>
+                        <ContextMenuItem
+                          v-for="destination in allCards.filter((entry) => entry.id !== cardId)"
+                          :key="destination.id"
+                          @select="moveItem(item, destination.id)"
+                          >{{ destination.title }}</ContextMenuItem
+                        >
+                      </ContextMenuSubContent>
+                    </ContextMenuSub>
+                    <ContextMenuItem @select="removeItem(item)">{{
+                      item.managed ? '移回原位置' : '移除条目'
+                    }}</ContextMenuItem>
+                  </ContextMenuContent>
+                </ContextMenu>
+              </TransitionGroup>
             </div>
           </div>
+          <Button
+            v-if="undoMove"
+            variant="secondary"
+            size="sm"
+            class="absolute bottom-2 right-3 z-20 shadow"
+            @click="undoItemMove"
+            >撤销移动</Button
+          >
           <div
             v-if="!card.locked"
             class="absolute z-10"
@@ -802,24 +1007,49 @@ onUnmounted(() => {
             aria-hidden="true"
             @pointerdown="startResize"
           />
+          <div
+            v-if="snapGuide.y === 'top'"
+            class="pointer-events-none absolute inset-x-2 top-0 z-20 h-0.5 bg-primary"
+          />
+          <div
+            v-if="snapGuide.y === 'bottom'"
+            class="pointer-events-none absolute inset-x-2 bottom-0 z-20 h-0.5 bg-primary"
+          />
+          <div
+            v-if="snapGuide.x === 'left'"
+            class="pointer-events-none absolute inset-y-2 left-0 z-20 w-0.5 bg-primary"
+          />
+          <div
+            v-if="snapGuide.x === 'right'"
+            class="pointer-events-none absolute inset-y-2 right-0 z-20 w-0.5 bg-primary"
+          />
         </section>
       </ContextMenuTrigger>
       <ContextMenuContent v-if="card">
-        <ContextMenuItem @select="addFilesToCard">添加文件</ContextMenuItem>
+        <ContextMenuItem @select="addFilesToCard(false)">添加文件</ContextMenuItem>
         <ContextMenuItem @select="toggleLock">{{
           card.locked ? '解锁位置' : '锁定位置'
         }}</ContextMenuItem>
         <ContextMenuItem @select="startRename">重命名卡片</ContextMenuItem>
-        <ContextMenuItem @select="deleteOpen = true">删除卡片</ContextMenuItem>
+        <ContextMenuItem @select="openCardSettings">打开设置</ContextMenuItem>
+        <ContextMenuItem variant="destructive" @select="deleteOpen = true"
+          >删除卡片</ContextMenuItem
+        >
       </ContextMenuContent>
     </ContextMenu>
     <ConfirmDialog
       v-model:open="deleteOpen"
       title="删除桌面卡片"
-      :description="`将删除桌面卡片「${card?.title ?? ''}」；移入的文件会移回原桌面位置，其他引用不受影响。如有同名文件，请先重命名。`"
+      :description="`将删除桌面卡片「${card?.title ?? ''}」；卡片快捷方式会被删除，目标文件不受影响；旧版移入的文件会移回原桌面位置，如有同名文件请先重命名。`"
       confirm-text="删除"
       destructive
       @confirm="removeCard"
     />
   </div>
 </template>
+
+<style scoped>
+.card-items-move {
+  transition: transform 160ms ease;
+}
+</style>

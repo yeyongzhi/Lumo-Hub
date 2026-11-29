@@ -72,6 +72,8 @@ pub fn find_resources(db: &Connection, query: &str) -> Result<Vec<SearchResult>,
     let mut results = Vec::new();
     for row in rows {
         let (id, title, target, aliases) = row.map_err(|e| e.to_string())?;
+        // Resource discovery can still match paths, but unified search should prioritize
+        // the user's query against visible names and aliases to avoid incidental path hits.
         if matches(&title, &aliases, &target, query) {
             results.push(SearchResult {
                 id,
@@ -84,12 +86,25 @@ pub fn find_resources(db: &Connection, query: &str) -> Result<Vec<SearchResult>,
     Ok(results)
 }
 
+fn find_resources_for_unified_search(db: &Connection, query: &str) -> Result<Vec<SearchResult>, String> {
+    let mut statement = db.prepare("SELECT id,name,target,aliases FROM resources ORDER BY is_favorite DESC,usage_count DESC,last_opened_at DESC,name COLLATE NOCASE").map_err(|e| e.to_string())?;
+    let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))).map_err(|e| e.to_string())?;
+    let mut results = Vec::new();
+    for row in rows {
+        let (id, title, target, aliases) = row.map_err(|e| e.to_string())?;
+        if matches(&title, &aliases, "", query) {
+            results.push(SearchResult { id, title, subtitle: target, kind: "resource".into() });
+        }
+    }
+    Ok(results)
+}
+
 
 pub fn find_all(db:&Connection,query:&str)->Result<Vec<SearchResult>,String>{
     let query=query.trim();if query.is_empty(){return Ok(vec![])}
     let escaped=query.replace('\\',"\\\\").replace('%',"\\%").replace('_',"\\_");
     let pattern=format!("%{escaped}%");let prefix=format!("{escaped}%");
-    let mut results=find_resources(db,query)?;
+    let mut results=find_resources_for_unified_search(db,query)?;
     for (table,kind,column) in [("notes","note","content"),("stickies","sticky","content"),("countdowns","countdown","description")] {
         let subtitle=if kind=="countdown"{"target_date || ' · ' || COALESCE(description,'')"}else{"content"};
         let sql=format!("SELECT id,title,{subtitle} FROM {table} WHERE title LIKE ?1 ESCAPE '\\' OR COALESCE({column},'') LIKE ?1 ESCAPE '\\' ORDER BY lower(title)=lower(?2) DESC,lower(title) LIKE lower(?3) ESCAPE '\\' DESC,updated_at DESC LIMIT 12");

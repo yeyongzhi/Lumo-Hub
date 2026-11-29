@@ -328,13 +328,6 @@ async function revealItem(card: DesktopCard, item: DesktopCardItem) {
     store.notify(String(error));
   }
 }
-async function revealOriginal(card: DesktopCard, item: DesktopCardItem) {
-  try {
-    await api.revealDesktopCardOriginal(card.id, item.id);
-  } catch (error) {
-    store.notify(String(error));
-  }
-}
 async function copyItem(item: DesktopCardItem) {
   try {
     await navigator.clipboard.writeText(item.target);
@@ -475,10 +468,21 @@ async function toggleDesktopVisibility(card: DesktopCard) {
     store.notify(`切换桌面显示状态失败：${String(error)}`);
   }
 }
+
+async function openCardFolder() {
+  try {
+    await api.openDesktopCardStorageFolder();
+  } catch (error) {
+    store.notify(`无法打开桌面卡片文件夹：${String(error)}`);
+  }
+}
 </script>
 
 <template>
   <div class="flex h-full min-h-0 flex-1 flex-col gap-4 overflow-hidden">
+    <p class="shrink-0 text-sm text-muted-foreground">
+      拖入快捷方式时可选择是否删除原快捷方式；拖入其他文件或文件夹时会创建快捷方式，原文件保持不变。快捷方式保存在桌面卡片文件夹中。
+    </p>
     <div
       class="flex shrink-0 flex-wrap items-center justify-between gap-3"
       aria-label="桌面卡片操作"
@@ -490,6 +494,7 @@ async function toggleDesktopVisibility(card: DesktopCard) {
         aria-label="搜索卡片名称"
       />
       <div class="flex flex-wrap items-center gap-2">
+        <Button variant="outline" @click="openCardFolder">打开卡片文件夹</Button>
         <Button :disabled="busy" @click="openCreateDialog"
           ><Plus data-icon="inline-start" />新建卡片</Button
         >
@@ -544,7 +549,7 @@ async function toggleDesktopVisibility(card: DesktopCard) {
                     ><Pencil
                   /></Button>
                   <Button
-                    variant="ghost"
+                    variant="danger"
                     size="icon-sm"
                     :aria-label="`删除卡片 ${card.title}`"
                     title="删除卡片"
@@ -609,7 +614,7 @@ async function toggleDesktopVisibility(card: DesktopCard) {
                         <Button
                           variant="ghost"
                           class="h-28 w-full min-w-0 flex-col items-center justify-center gap-3 rounded-2xl px-3 py-3"
-                          :title="item.target"
+                          :title="item.name"
                           :class="
                             batchCardId === card.id && selectedItems.includes(item.id)
                               ? 'rounded-md bg-primary/15 ring-2 ring-primary'
@@ -660,11 +665,6 @@ async function toggleDesktopVisibility(card: DesktopCard) {
                         >打开所在位置</ContextMenuItem
                       >
                       <ContextMenuItem @select="copyItem(item)">复制路径</ContextMenuItem>
-                      <ContextMenuItem
-                        v-if="item.original_path"
-                        @select="revealOriginal(card, item)"
-                        >查看原桌面位置</ContextMenuItem
-                      >
                       <ContextMenuItem
                         :disabled="card.items[0]?.id === item.id"
                         @select="
@@ -1017,7 +1017,7 @@ async function toggleDesktopVisibility(card: DesktopCard) {
     <ConfirmDialog
       v-model:open="deleteOpen"
       title="删除桌面卡片"
-      :description="`将删除桌面卡片「${deleteTarget?.title ?? ''}」；移入的文件会移回原桌面位置，其他引用不受影响。如有同名文件，请先重命名。`"
+      :description="`将删除桌面卡片「${deleteTarget?.title ?? ''}」；卡片快捷方式会被删除，目标文件不受影响；旧版移入的文件会移回原桌面位置，如有同名文件请先重命名。`"
       confirm-text="删除"
       destructive
       @confirm="removeCard"

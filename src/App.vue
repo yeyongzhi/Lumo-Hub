@@ -211,9 +211,11 @@ watch(
   { immediate: true },
 );
 const page = ref<PageId>('home');
-const settingsRequest = ref<{ section: 'about' | 'home'; checkUpdate: boolean; id: number } | null>(
-  null,
-);
+const settingsRequest = ref<{
+  section: 'about' | 'home' | 'desktop-cards';
+  checkUpdate: boolean;
+  id: number;
+} | null>(null);
 async function openAbout(checkUpdate = false) {
   if (!(await navigate('settings'))) return;
   settingsRequest.value = {
@@ -562,6 +564,15 @@ onMounted(async () => {
     'lumo-navigate',
     async ({ payload }) => {
       if (!(await navigate(payload.page))) return;
+      // 设置页 id 携带目标区块（桌面卡片菜单「打开设置」会传 desktop-cards）。
+      if (payload.page === 'settings' && payload.id === 'desktop-cards') {
+        settingsRequest.value = {
+          section: 'desktop-cards',
+          checkUpdate: false,
+          id: (settingsRequest.value?.id ?? 0) + 1,
+        };
+        return;
+      }
       if (payload.id)
         store.searchTarget = {
           kind:

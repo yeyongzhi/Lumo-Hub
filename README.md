@@ -8,7 +8,7 @@ Lumo-Hub 是一款面向 Windows 的桌面效率工作台。它把常用应用�
 
 [产品介绍](https://yeyongzhi.github.io/Lumo-Hub/) · [功能与使用指南](https://yeyongzhi.github.io/Lumo-Hub/guide) · [更新日志](https://yeyongzhi.github.io/Lumo-Hub/changelog) · [下载 Windows 版](https://github.com/yeyongzhi/Lumo-Hub/releases)
 
-> 当前代码版本：**0.0.1-beta.15（测试版）**。测试版仍在完善中，首次使用或升级前请备份重要内容。
+> 当前代码版本：**0.0.1-beta.16（测试版）**。测试版仍在完善中，首次使用或升级前请备份重要内容。
 
 [查看最新测试版及全部发布](https://github.com/yeyongzhi/Lumo-Hub/releases)
 
@@ -20,7 +20,7 @@ Lumo-Hub 是一款面向 Windows 的桌面效率工作台。它把常用应用�
 
 ### 桌面卡片
 
-启用桌面卡片后，可以将文件和快捷方式分类放在桌面，支持标题悬停展开、网格或列表显示及自适应高度。桌面文件拖入时会移入专属文件夹，备份不包含这些文件。
+启用桌面卡片后，可以将文件和快捷方式分类放在桌面，支持标题悬停展开、网格或列表显示及自适应高度。拖入文件或文件夹时会创建快捷方式，原文件保留在原处；拖入已有快捷方式时可选择是否删除原快捷方式。
 
 ### 按自己的习惯整理首页
 
