@@ -48,7 +48,7 @@ import {
 
 const cardId = new URLSearchParams(location.search).get('desktop-card') ?? '';
 const card = ref<DesktopCard | null>(null);
-const allCards = ref<DesktopCard[]>([]);
+const destinations = ref<Pick<DesktopCard, 'id' | 'title'>[]>([]);
 const dropHint = ref(false);
 const snapGuide = ref<{ x: string | null; y: string | null }>({ x: null, y: null });
 const error = useToastMessage();
@@ -109,10 +109,10 @@ const itemIconClass = computed(() => {
 
 async function loadCard() {
   try {
-    const cards = await api.listDesktopCards();
+    const [current, otherCards] = await api.getDesktopCard(cardId);
     if (disposed) return;
-    allCards.value = cards;
-    card.value = cards.find((item) => item.id === cardId) ?? null;
+    destinations.value = otherCards;
+    card.value = current;
     await nextTick();
     void updateWindowHeight();
   } catch (e) {
@@ -969,11 +969,11 @@ onUnmounted(() => {
                       "
                       >向后移动</ContextMenuItem
                     >
-                    <ContextMenuSub v-if="allCards.length > 1">
+                    <ContextMenuSub v-if="destinations.length">
                       <ContextMenuSubTrigger>移动到其他卡片</ContextMenuSubTrigger>
                       <ContextMenuSubContent>
                         <ContextMenuItem
-                          v-for="destination in allCards.filter((entry) => entry.id !== cardId)"
+                          v-for="destination in destinations"
                           :key="destination.id"
                           @select="moveItem(item, destination.id)"
                           >{{ destination.title }}</ContextMenuItem

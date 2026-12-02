@@ -125,6 +125,7 @@ pub fn run() {
         shortcut_error: Mutex::new(None), shortcut_capture: Mutex::new(None), backup_error: Mutex::new(None),
     });
             app.manage(home_metrics::MetricsState::default());
+            app.manage(desktop_cards::CardWindowState::default());
             builtin_tools::start(app.handle().clone());
             desktop::setup(app.handle()).map_err(std::io::Error::other)?;
             // 旧版本写入的自启动命令不带 --autostart，升级后统一重写一次。
@@ -133,8 +134,6 @@ pub fn run() {
             }
             reminders::start(app.handle().clone());
             automatic_backup::start(app.handle().clone());
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move { if let Err(error) = desktop_cards::sync_windows(&handle).await { let _ = handle.emit("lumo-cards-error", error); } });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -199,6 +198,7 @@ pub fn run() {
             backup::export_backup,
             backup::restore_backup,
             desktop_cards::desktop_cards_list,
+            desktop_cards::desktop_cards_get,
             desktop_cards::desktop_cards_create,
             desktop_cards::desktop_cards_rename,
             desktop_cards::desktop_cards_update_identity,

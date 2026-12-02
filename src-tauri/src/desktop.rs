@@ -52,8 +52,10 @@ pub fn setup(app:&tauri::AppHandle)->Result<(),String>{
     }
     let show=MenuItem::with_id(app,"show","打开 Lumo",true,None::<&str>).map_err(|e|e.to_string())?;
     let quick=MenuItem::with_id(app,"quick","快捷启动",true,None::<&str>).map_err(|e|e.to_string())?;
+    let pause_cards = MenuItem::with_id(app, "pause-cards", "暂停桌面卡片", true, None::<&str>).map_err(|e| e.to_string())?;
+    let retry_cards = MenuItem::with_id(app, "retry-cards", "重新加载桌面卡片", true, None::<&str>).map_err(|e| e.to_string())?;
     let quit=MenuItem::with_id(app,"quit","退出",true,None::<&str>).map_err(|e|e.to_string())?;
-    let menu=Menu::with_items(app,&[&show,&quick,&quit]).map_err(|e|e.to_string())?;
+    let menu=Menu::with_items(app,&[&show,&quick,&pause_cards,&retry_cards,&quit]).map_err(|e|e.to_string())?;
     // Embed the tray asset directly so icon changes invalidate the Rust build.
     let decoder=png::Decoder::new(std::io::Cursor::new(include_bytes!("../icons/128x128.png")));
     let mut reader=decoder.read_info().map_err(|e|e.to_string())?;
@@ -66,7 +68,18 @@ pub fn setup(app:&tauri::AppHandle)->Result<(),String>{
         window.set_icon(tray_icon.clone()).map_err(|e|e.to_string())?;
     }
     TrayIconBuilder::with_id("lumo-tray").icon(tray_icon).tooltip("Lumo · 随时启动与记录").menu(&menu).show_menu_on_left_click(false)
-    .on_menu_event(|app,event|match event.id.as_ref(){"show"=>show_main(app),"quick"=>{let _=crate::launcher::show(app);},"quit"=>{remember(app);let _=app.emit("lumo-quit-requested",());},_=>{}})
+    .on_menu_event(move |app, event| match event.id.as_ref() {
+        "show" => show_main(app),
+        "quick" => { let _ = crate::launcher::show(app); }
+        "pause-cards" => {
+            let paused = crate::desktop_cards::toggle_pause(app);
+            let _ = pause_cards.set_text(if paused { "恢复桌面卡片" } else { "暂停桌面卡片" });
+            let _ = retry_cards.set_enabled(!paused);
+        }
+        "retry-cards" => crate::desktop_cards::retry_windows(app),
+        "quit" => { remember(app); let _ = app.emit("lumo-quit-requested", ()); }
+        _ => {}
+    })
     .on_tray_icon_event(|tray,event|{if matches!(event,TrayIconEvent::Click{button:MouseButton::Left,button_state:MouseButtonState::Up,..}){show_main(tray.app_handle());}}).build(app).map_err(|e|e.to_string())?;
     Ok(())
 }

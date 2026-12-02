@@ -160,7 +160,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         return;
       }
       await migrateLegacyStorage();
-      await reload();
+      await reload(false);
       initialized.value = true;
     } catch (error) {
       startupError.value = String(error);
@@ -168,7 +168,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     }
   }
 
-  async function reload() {
+  async function reload(includeCards = true) {
     await settingChain;
     const [n, noteIssues, s, c, r, g, cardList] = await Promise.all([
       api.listNotes(),
@@ -177,7 +177,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       api.listCountdowns(),
       api.listResources(),
       api.listGroups(),
-      api.listDesktopCards().catch((error) => {
+      (includeCards ? api.listDesktopCards() : Promise.resolve(cards.value)).catch((error) => {
         notify(`桌面卡片加载失败：${String(error)}`);
         return cards.value;
       }),

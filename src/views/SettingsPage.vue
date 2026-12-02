@@ -394,7 +394,7 @@ async function restoreBackup() {
               class="h-9 w-full justify-start gap-2 rounded-lg px-3 text-sm"
               :class="
                 section === item.id
-                  ? 'bg-primary/10 font-semibold text-primary'
+                  ? 'bg-primary/10 font-semibold text-primary hover:bg-primary/10 hover:text-primary dark:hover:bg-primary/10'
                   : 'text-muted-foreground'
               "
               :aria-current="section === item.id ? 'page' : undefined"
@@ -407,7 +407,7 @@ async function restoreBackup() {
       <div class="shrink-0 border-t border-border p-2">
         <Button
           variant="ghost"
-          class="w-full justify-start gap-2"
+          class="w-full justify-center gap-2"
           @click="emit('navigate', 'home')"
         >
           <ArrowLeft />返回首页

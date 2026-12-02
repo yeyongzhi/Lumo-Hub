@@ -130,6 +130,8 @@ export const api = {
   exportBackup: (destination: string) => invoke<void>('export_backup', { destination }),
   restoreBackup: (source: string) => invoke<void>('restore_backup', { source }),
   listDesktopCards: () => invoke<DesktopCard[]>('desktop_cards_list'),
+  getDesktopCard: (id: string) =>
+    invoke<[DesktopCard, Pick<DesktopCard, 'id' | 'title'>[]]>('desktop_cards_get', { id }),
   createDesktopCard: (title?: string, icon?: string | null, emoji?: string | null) =>
     invoke<DesktopCard>('desktop_cards_create', {
       title: title ?? null,

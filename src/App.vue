@@ -91,6 +91,7 @@ const updateInstallPrompt = ref(false);
 let downloadedUpdate: Update | null = null;
 const installingUpdate = ref(false);
 let updateCheckTimer: ReturnType<typeof setTimeout> | undefined;
+let startupCardsTimer: ReturnType<typeof setTimeout> | undefined;
 let updateCheckInFlight = false;
 let updateCheckGeneration = 0;
 let updateChecksDisposed = false;
@@ -612,12 +613,25 @@ onMounted(async () => {
     } catch (e) {
       store.notify(String(e));
     }
+    // 先让主界面完成首次渲染；隐藏的自启动窗口也能通过定时器继续加载卡片。
+    await nextTick();
+    startupCardsTimer = setTimeout(() => {
+      void (async () => {
+        await store.reloadCards();
+        try {
+          await api.syncDesktopCards();
+        } catch (e) {
+          store.notify(`桌面卡片加载失败：${String(e)}`);
+        }
+      })();
+    }, 300);
   }
   removeThemeListener = watchSystemTheme(() => store.settings);
 });
 onUnmounted(() => {
   updateChecksDisposed = true;
   clearTimeout(updateCheckTimer);
+  clearTimeout(startupCardsTimer);
   void clearDownloadedUpdate();
   updateCheckGeneration++;
   window.removeEventListener('keydown', keyboard);

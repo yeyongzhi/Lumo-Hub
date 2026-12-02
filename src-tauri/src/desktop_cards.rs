@@ -470,6 +470,24 @@ fn card_views(cards: &[DesktopCard], data_dir: &Path) -> Vec<DesktopCardView> {
     cards.iter().map(|card| card_view(card, data_dir)).collect()
 }
 
+#[derive(Default)]
+pub struct CardWindowState {
+    paused: std::sync::atomic::AtomicBool,
+    sync: tauri::async_runtime::Mutex<()>,
+}
+
+pub fn toggle_pause(app: &AppHandle) -> bool {
+    use std::sync::atomic::Ordering;
+    let paused = !app.state::<CardWindowState>().paused.fetch_xor(true, Ordering::SeqCst);
+    spawn_sync(app);
+    paused
+}
+
+pub fn retry_windows(app: &AppHandle) {
+    emit_changed(app);
+    spawn_sync(app);
+}
+
 fn spawn_sync(app: &AppHandle) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -477,6 +495,36 @@ fn spawn_sync(app: &AppHandle) {
             let _ = handle.emit("lumo-cards-error", error);
         }
     });
+}
+
+#[derive(Serialize)]
+pub struct CardDestination {
+    id: String,
+    title: String,
+}
+
+#[tauri::command]
+pub async fn desktop_cards_get(
+    app: AppHandle,
+    id: String,
+) -> Result<(DesktopCardView, Vec<CardDestination>), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let (data_dir, mut cards) = {
+            let _operation = state.data_operation.lock().map_err(|_| "数据操作状态不可用")?;
+            let data_dir = state.data_dir.lock().map_err(|_| "目录不可用")?.clone();
+            let cards = load(&data_dir)?;
+            (data_dir, cards)
+        };
+        cards.sort_by(|a, b| a.sort_order.cmp(&b.sort_order).then_with(|| a.created_at.cmp(&b.created_at)));
+        let index = cards.iter().position(|card| card.id == id).ok_or("卡片不存在")?;
+        let card = cards.remove(index);
+        let destinations = cards.into_iter().map(|card| CardDestination {
+            id: card.id,
+            title: card.title,
+        }).collect();
+        Ok((card_view(&card, &data_dir), destinations))
+    }).await.map_err(|e| e.to_string())?
 }
 
 fn emit_changed(app: &AppHandle) {
@@ -531,7 +579,7 @@ pub fn desktop_cards_list(app: AppHandle, state: State<'_, AppState>) -> Result<
         changed = true;
     }
     if changed { save(&data_dir, &cards)?; }
-    if version < 3 { spawn_sync(&app); }
+    drop(_operation);
     cards.sort_by(|a, b| {
         a.sort_order
             .cmp(&b.sort_order)
@@ -1381,7 +1429,6 @@ fn avoid_card_overlap(app: &AppHandle, window: &tauri::WebviewWindow) -> Result<
 pub fn desktop_cards_avoid_overlap(window: tauri::WebviewWindow, state: State<'_, AppState>) -> Result<(), String> {
     if !window.label().starts_with("desktop-card-") { return Err("窗口与卡片不匹配".into()); }
     if state.settings.lock().map_err(|_| "设置不可用")?.desktop_cards.allow_overlap { return Ok(()); }
-    let _operation = state.data_operation.lock().map_err(|_| "数据操作状态不可用")?;
     avoid_card_overlap(window.app_handle(), &window)
 }
 
@@ -1437,6 +1484,17 @@ pub async fn desktop_cards_sync(app: AppHandle) -> Result<(), String> {
 }
 
 pub async fn sync_windows(app: &AppHandle) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let window_state = app.state::<CardWindowState>();
+    let _sync = window_state.sync.lock().await;
+    if window_state.paused.load(Ordering::SeqCst) {
+        for (label, window) in app.webview_windows() {
+            if label.starts_with("desktop-card-") {
+                let _ = window.destroy();
+            }
+        }
+        return Ok(());
+    }
     let state = app.try_state::<AppState>().ok_or("应用状态不可用")?;
     if state
         .recovery_error
@@ -1452,9 +1510,6 @@ pub async fn sync_windows(app: &AppHandle) -> Result<(), String> {
         .map_err(|_| "设置不可用")?
         .desktop_cards
         .enabled;
-    let data_dir = state.data_dir.lock().map_err(|_| "目录不可用")?.clone();
-    let mut stored_cards = load(&data_dir)?;
-    let mut changed = recover_interrupted_moves(&mut stored_cards);
     let main = app.get_webview_window("main");
     let monitors = main
         .as_ref()
@@ -1464,39 +1519,50 @@ pub async fn sync_windows(app: &AppHandle) -> Result<(), String> {
         .as_ref()
         .and_then(|window| window.current_monitor().ok().flatten())
         .or_else(|| monitors.first().cloned());
-    if let Some(monitor) = fallback_monitor {
-        let area = monitor.work_area();
-        for card in &mut stored_cards {
-            let intersects = monitors.iter().any(|monitor| {
-                let area = monitor.work_area();
-                card.x as i64 + card.width as i64 > area.position.x as i64
-                    && (card.x as i64) < area.position.x as i64 + area.size.width as i64
-                    && card.y as i64 + card.height as i64 > area.position.y as i64
-                    && (card.y as i64) < area.position.y as i64 + area.size.height as i64
-            });
-            if !intersects {
-                let (x, y) = clamp_point(
-                    area.position.x + 48,
-                    area.position.y + 48,
-                    card.width,
-                    card.height,
-                    area.position.x,
-                    area.position.y,
-                    area.position.x.saturating_add(area.size.width as i32),
-                    area.position.y.saturating_add(area.size.height as i32),
-                );
-                card.x = x;
-                card.y = y;
-                card.updated_at = db::timestamp();
-                if let Some(window) = app.get_webview_window(&window_label(&card.id)) {
-                    let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+    let mut repositioned = Vec::new();
+    let stored_cards = {
+        let _operation = state.data_operation.lock().map_err(|_| "数据操作状态不可用")?;
+        let data_dir = state.data_dir.lock().map_err(|_| "目录不可用")?.clone();
+        let mut stored_cards = load(&data_dir)?;
+        let mut changed = recover_interrupted_moves(&mut stored_cards);
+        if let Some(monitor) = fallback_monitor {
+            let area = monitor.work_area();
+            for card in &mut stored_cards {
+                let intersects = monitors.iter().any(|monitor| {
+                    let area = monitor.work_area();
+                    card.x as i64 + card.width as i64 > area.position.x as i64
+                        && (card.x as i64) < area.position.x as i64 + area.size.width as i64
+                        && card.y as i64 + card.height as i64 > area.position.y as i64
+                        && (card.y as i64) < area.position.y as i64 + area.size.height as i64
+                });
+                if !intersects {
+                    let (x, y) = clamp_point(
+                        area.position.x + 48,
+                        area.position.y + 48,
+                        card.width,
+                        card.height,
+                        area.position.x,
+                        area.position.y,
+                        area.position.x.saturating_add(area.size.width as i32),
+                        area.position.y.saturating_add(area.size.height as i32),
+                    );
+                    card.x = x;
+                    card.y = y;
+                    card.updated_at = db::timestamp();
+                    repositioned.push((window_label(&card.id), x, y));
+                    changed = true;
                 }
-                changed = true;
             }
         }
-    }
-    if changed {
-        save(&data_dir, &stored_cards)?;
+        if changed {
+            save(&data_dir, &stored_cards)?;
+        }
+        stored_cards
+    };
+    for (label, x, y) in repositioned {
+        if let Some(window) = app.get_webview_window(&label) {
+            let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+        }
     }
     let cards = if enabled {
         stored_cards
@@ -1517,21 +1583,26 @@ pub async fn sync_windows(app: &AppHandle) -> Result<(), String> {
             let _ = window.destroy();
         }
     }
+    let mut errors = Vec::new();
     for card in &cards {
-        ensure_window(app, card)
-            .await
-            .map_err(|error| format!("卡片「{}」显示失败：{error}", card.title))?;
+        if window_state.paused.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if let Err(error) = ensure_window(app, card).await {
+            errors.push(format!("卡片「{}」显示失败：{error}", card.title));
+        }
     }
     let allow_overlap = state.settings.lock().map_err(|_| "设置不可用")?.desktop_cards.allow_overlap;
     if enabled && !allow_overlap {
-        let _operation = state.data_operation.lock().map_err(|_| "数据操作状态不可用")?;
         for card in &cards {
             if let Some(window) = app.get_webview_window(&window_label(&card.id)) {
-                avoid_card_overlap(app, &window)?;
+                if let Err(error) = avoid_card_overlap(app, &window) {
+                    errors.push(format!("卡片「{}」避让失败：{error}", card.title));
+                }
             }
         }
     }
-    Ok(())
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("\n")) }
 }
 
 async fn ensure_window(app: &AppHandle, card: &DesktopCard) -> Result<(), String> {
