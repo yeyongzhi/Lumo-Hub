@@ -1,6 +1,6 @@
 // 桌面卡片：卡片数据、命令接口与常驻桌面的置底窗口。
 // 卡片条目是引用（原文件不移动），点击条目用系统默认方式打开。
-use crate::{app_icon, app_scan, commands, db, AppState};
+use crate::{app_icon, app_scan, commands, db, notifications, AppState};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, path::PathBuf};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -23,6 +23,26 @@ const CARD_ICONS: &[&str] = &[
     "home",
     "briefcase-business",
     "book-open",
+    "music",
+    "camera",
+    "image",
+    "gamepad-2",
+    "code",
+    "terminal",
+    "plane",
+    "car",
+    "shopping-cart",
+    "dumbbell",
+    "coffee",
+    "clock",
+    "calendar",
+    "mail",
+    "map-pin",
+    "graduation-cap",
+    "utensils",
+    "film",
+    "wallet",
+    "moon",
 ];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -270,23 +290,58 @@ fn effective_target(item: &DesktopCardItem) -> &str {
     &item.target
 }
 
-fn restore_managed(item: &DesktopCardItem) -> Result<(), String> {
+// 删除卡片/条目的归还结果：restored=已移回桌面，cleaned=失效快捷方式已清理，untouched=普通引用无需处理。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestoreOutcome {
+    Restored,
+    Cleaned,
+    Untouched,
+}
+
+// 快捷方式移回桌面时重名自动追加序号，避免覆盖桌面已有项目。
+fn unique_desktop_link_path(desktop: &Path, name: &str) -> PathBuf {
+    let mut candidate = desktop.join(format!("{name}.lnk"));
+    let mut index = 2;
+    while candidate.exists() {
+        candidate = desktop.join(format!("{name} ({index}).lnk"));
+        index += 1;
+    }
+    candidate
+}
+
+// 归还条目：卡片自建快捷方式移回 desktop（失效的清理），旧版托管文件移回原桌面位置。
+fn restore_managed(item: &DesktopCardItem, desktop: &Path) -> Result<RestoreOutcome, String> {
     if item.owned_shortcut {
-        let path = Path::new(&item.target);
-        if path.exists() {
-            fs::remove_file(path).map_err(|error| format!("无法删除卡片快捷方式：{error}"))?;
+        let source = Path::new(&item.target);
+        if !source.exists() {
+            // 快捷方式已不存在：视为完成归还。
+            return Ok(RestoreOutcome::Untouched);
         }
-        return Ok(());
+        let links = app_scan::resolve_shortcuts(&[item.target.clone()]).ok();
+        let broken = links
+            .as_ref()
+            .and_then(|links| links.get(&app_scan::path_key(&item.target)))
+            .map(|link| link.target.trim().is_empty() || !Path::new(link.target.trim()).exists())
+            .unwrap_or(false); // 解析失败按有效处理，照常归还给用户
+        if broken {
+            fs::remove_file(source).map_err(|error| format!("无法清理失效快捷方式：{error}"))?;
+            return Ok(RestoreOutcome::Cleaned);
+        }
+        let name = source.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let destination = unique_desktop_link_path(desktop, &name);
+        fs::rename(source, &destination)
+            .map_err(|error| format!("无法将快捷方式移回桌面：{error}"))?;
+        return Ok(RestoreOutcome::Restored);
     }
     let Some(original) = item.original_path.as_deref() else {
-        return Ok(());
+        return Ok(RestoreOutcome::Untouched);
     };
     let source = Path::new(&item.target);
     let destination = Path::new(original);
     if !source.exists() {
         // 卡片内的文件已不存在（例如被手动删除或移动）：没有可移回的内容，
         // 因此视为已完成恢复，避免留下无法移除的坏条目、也无法删除整张卡片。
-        return Ok(());
+        return Ok(RestoreOutcome::Untouched);
     }
     if destination.exists() {
         return Err(format!(
@@ -294,8 +349,8 @@ fn restore_managed(item: &DesktopCardItem) -> Result<(), String> {
             destination.display()
         ));
     }
-    fs::rename(source, destination)
-        .map_err(|error| format!("无法将 {} 移回桌面：{error}", item.name))
+    fs::rename(source, destination).map_err(|error| format!("无法将 {} 移回桌面：{error}", item.name))?;
+    Ok(RestoreOutcome::Restored)
 }
 
 #[tauri::command]
@@ -742,13 +797,19 @@ pub fn desktop_cards_delete(
     id: String,
 ) -> Result<(), String> {
     let data_dir = state.data_dir.lock().map_err(|_| "目录不可用")?.clone();
+    let desktop = dirs::desktop_dir().ok_or("无法获取桌面目录")?;
+    let (mut restored, mut cleaned) = (0usize, 0usize);
     let icons = with_cards(&state, |cards| {
         let index = cards
             .iter()
             .position(|card| card.id == id)
             .ok_or("卡片不存在")?;
         for item in &cards[index].items {
-            restore_managed(item)?;
+            match restore_managed(item, &desktop)? {
+                RestoreOutcome::Restored => restored += 1,
+                RestoreOutcome::Cleaned => cleaned += 1,
+                RestoreOutcome::Untouched => {}
+            }
         }
         let card = cards.remove(index);
         Ok(card
@@ -773,8 +834,19 @@ pub fn desktop_cards_delete(
     for path in icons {
         let _ = fs::remove_file(path);
     }
+    // 条目已归还，清理卡片自己的存储子目录（仅在为空时生效）。
+    if let Ok(folder) = desktop_card_storage_path() {
+        let _ = fs::remove_dir(folder.join(&id));
+    }
     if let Some(window) = app.get_webview_window(&window_label(&id)) {
         let _ = window.destroy();
+    }
+    if restored > 0 || cleaned > 0 {
+        let mut message = format!("已将 {restored} 个项目移回桌面");
+        if cleaned > 0 {
+            message.push_str(&format!("，{cleaned} 个失效快捷方式已清理"));
+        }
+        let _ = notifications::send(&app, "卡片已删除", &message);
     }
     emit_changed(&app);
     Ok(())
@@ -834,7 +906,7 @@ pub fn desktop_cards_set_interactive(
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+            GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
         };
         let hwnd = window.hwnd().map_err(|error| error.to_string())?.0;
         unsafe {
@@ -847,7 +919,7 @@ pub fn desktop_cards_set_interactive(
         }
         if active {
             window.set_focus().map_err(|error| error.to_string())?;
-        } else {
+        } else if unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_TOPMOST as isize == 0 {
             pin_to_desktop(&window)?;
         }
     }
@@ -1106,6 +1178,7 @@ pub fn desktop_cards_remove_item(
     item_id: String,
 ) -> Result<(), String> {
     let data_dir = state.data_dir.lock().map_err(|_| "目录不可用")?.clone();
+    let desktop = dirs::desktop_dir().ok_or("无法获取桌面目录")?;
     let icon = with_cards(&state, |cards| {
         let card = cards
             .iter_mut()
@@ -1116,7 +1189,7 @@ pub fn desktop_cards_remove_item(
             .iter()
             .position(|item| item.id == item_id)
             .ok_or("条目不存在")?;
-        restore_managed(&card.items[index])?;
+        restore_managed(&card.items[index], &desktop)?;
         let item = card.items.remove(index);
         card.updated_at = db::timestamp();
         let icon = item
@@ -1239,11 +1312,28 @@ pub fn desktop_cards_reveal_item(
     if item.kind == "web" {
         return Err("网址没有本地文件夹".into());
     }
-    let target = effective_target(item);
-    if !Path::new(target).exists() {
+    let mut target = effective_target(item).to_string();
+    for _ in 0..8 {
+        if !Path::new(&target).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk")) {
+            break;
+        }
+        let links = app_scan::resolve_shortcuts(&[target.clone()])?;
+        let next = links.get(&app_scan::path_key(&target))
+            .map(|link| link.target.trim())
+            .filter(|path| !path.is_empty())
+            .ok_or("无法找到快捷方式指向的文件")?;
+        if app_scan::path_key(next) == app_scan::path_key(&target) {
+            return Err("快捷方式指向自身".into());
+        }
+        target = next.to_string();
+    }
+    if Path::new(&target).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("lnk")) {
+        return Err("快捷方式嵌套过深或存在循环".into());
+    }
+    if !Path::new(&target).exists() {
         return Err("路径已失效，请先找回文件".into());
     }
-    tauri_plugin_opener::reveal_item_in_dir(target)
+    tauri_plugin_opener::reveal_item_in_dir(&target)
         .map_err(|error| format!("无法打开所在位置：{error}"))
 }
 
@@ -2015,8 +2105,10 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn card_shortcut_points_to_original_and_removal_preserves_it() {
+    fn card_shortcut_points_to_original_and_removal_returns_it_to_desktop() {
         let folder = Folder::new();
+        let desktop = folder.0.join("desktop");
+        fs::create_dir(&desktop).unwrap();
         let source = folder.0.join("原文件.txt");
         let shortcut = folder.0.join("卡片入口.lnk");
         fs::write(&source, "内容").unwrap();
@@ -2026,9 +2118,52 @@ mod tests {
         let mut item = sample_card("test").items.remove(0);
         item.target = shortcut.to_string_lossy().into_owned();
         item.owned_shortcut = true;
-        restore_managed(&item).unwrap();
+        let outcome = restore_managed(&item, &desktop).unwrap();
+        assert_eq!(outcome, RestoreOutcome::Restored);
         assert!(!shortcut.exists());
+        let moved = desktop.join("卡片入口.lnk");
+        assert!(moved.exists());
+        let links = app_scan::resolve_shortcuts(&[moved.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(app_scan::path_key(&links[&app_scan::path_key(&moved.to_string_lossy())].target), app_scan::path_key(&source.to_string_lossy()));
         assert_eq!(fs::read_to_string(source).unwrap(), "内容");
+    }
+
+    #[test]
+    fn broken_card_shortcut_is_cleaned_instead_of_moved_back() {
+        let folder = Folder::new();
+        let desktop = folder.0.join("desktop");
+        fs::create_dir(&desktop).unwrap();
+        let missing = folder.0.join("缺失目标.txt");
+        let shortcut = folder.0.join("失效入口.lnk");
+        fs::write(&missing, "x").unwrap();
+        create_card_shortcut(&missing, &shortcut).unwrap();
+        fs::remove_file(&missing).unwrap();
+        let mut item = sample_card("test").items.remove(0);
+        item.target = shortcut.to_string_lossy().into_owned();
+        item.owned_shortcut = true;
+        let outcome = restore_managed(&item, &desktop).unwrap();
+        assert_eq!(outcome, RestoreOutcome::Cleaned);
+        assert!(!shortcut.exists());
+        assert!(desktop.read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn returned_shortcut_gets_suffix_on_desktop_conflict() {
+        let folder = Folder::new();
+        let desktop = folder.0.join("desktop");
+        fs::create_dir(&desktop).unwrap();
+        let source = folder.0.join("原文件.txt");
+        let shortcut = folder.0.join("卡片入口.lnk");
+        fs::write(&source, "内容").unwrap();
+        create_card_shortcut(&source, &shortcut).unwrap();
+        fs::write(desktop.join("卡片入口.lnk"), b"existing").unwrap();
+        let mut item = sample_card("test").items.remove(0);
+        item.target = shortcut.to_string_lossy().into_owned();
+        item.owned_shortcut = true;
+        let outcome = restore_managed(&item, &desktop).unwrap();
+        assert_eq!(outcome, RestoreOutcome::Restored);
+        assert!(desktop.join("卡片入口 (2).lnk").exists());
+        assert_eq!(fs::read_to_string(desktop.join("卡片入口.lnk")).unwrap(), "existing");
     }
 
     #[test]
@@ -2138,15 +2273,15 @@ mod tests {
         let mut item = sample_card("test").items.remove(0);
         item.original_path = Some(original.to_string_lossy().into_owned());
         item.target = stored.to_string_lossy().into_owned();
-        assert!(restore_managed(&item).is_err());
+        assert!(restore_managed(&item, &folder.0).is_err());
         assert_eq!(fs::read_to_string(&original).unwrap(), "existing data");
         assert_eq!(fs::read_to_string(&stored).unwrap(), "card data");
         fs::remove_file(&original).unwrap();
-        restore_managed(&item).unwrap();
+        restore_managed(&item, &folder.0).unwrap();
         assert_eq!(fs::read_to_string(&original).unwrap(), "card data");
         assert!(!stored.exists());
         assert_eq!(effective_target(&item), original.to_str().unwrap());
-        restore_managed(&item).unwrap();
+        restore_managed(&item, &folder.0).unwrap();
     }
 
     #[test]
@@ -2157,7 +2292,7 @@ mod tests {
         item.original_path = Some(original.to_string_lossy().into_owned());
         item.target = folder.0.join("stored.txt").to_string_lossy().into_owned();
         // 卡片文件与原桌面文件都已不存在时，移除条目/删除卡片仍应成功。
-        restore_managed(&item).unwrap();
+        restore_managed(&item, &folder.0).unwrap();
         assert!(!original.exists());
     }
 
@@ -2171,7 +2306,7 @@ mod tests {
         let mut item = sample_card("test").items.remove(0);
         item.original_path = Some(original.to_string_lossy().into_owned());
         item.target = stored.to_string_lossy().into_owned();
-        restore_managed(&item).unwrap();
+        restore_managed(&item, &folder.0).unwrap();
         assert_eq!(
             fs::read_to_string(original.join("file.txt")).unwrap(),
             "content"

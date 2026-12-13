@@ -7,6 +7,8 @@ import { LogicalSize, PhysicalPosition } from '@tauri-apps/api/dpi';
 import { ask, open } from '@tauri-apps/plugin-dialog';
 import {
   AppWindow,
+  ChevronDown,
+  ChevronUp,
   Ellipsis,
   FileText,
   Globe,
@@ -14,7 +16,9 @@ import {
   Lock,
   LockOpen,
   Pencil,
-  RotateCcw,
+  Pin,
+  PinOff,
+  RefreshCw,
   Save,
   Search,
   Trash2,
@@ -59,6 +63,11 @@ let geometryTimer: ReturnType<typeof setTimeout> | undefined;
 const lastGeometry = { x: 0, y: 0, width: 0, height: 0 };
 
 const searchOpen = ref(false);
+const openContextMenu = ref<string | null>(null);
+let menuWindowSize: { width: number; height: number } | null = null;
+let menuTransition = Promise.resolve();
+const pinned = ref(false);
+const pinChanging = ref(false);
 const searchQuery = ref('');
 const searchInput = ref<ComponentPublicInstance | null>(null);
 const renameOpen = ref(false);
@@ -71,6 +80,8 @@ const adaptiveHeight = ref(true);
 const itemView = ref<'grid' | 'list'>('grid');
 const itemIconSize = ref<DesktopCardIconSize>('medium');
 const expanded = ref(false);
+const manuallyCollapsed = ref(false);
+const collapsed = computed(() => (autoFit.value ? !expanded.value : manuallyCollapsed.value));
 let collapseTimer: ReturnType<typeof setTimeout> | undefined;
 let pointerInside = false;
 const headerRef = ref<HTMLElement | null>(null);
@@ -134,14 +145,21 @@ function startResize(event: PointerEvent) {
   event.preventDefault();
   // 自动伸缩时高度由内容决定，只允许拖动宽度。
   void getCurrentWindow().startResizeDragging(
-    adaptiveHeight.value || (autoFit.value && !expanded.value) ? 'East' : 'SouthEast',
+    adaptiveHeight.value || collapsed.value ? 'East' : 'SouthEast',
   );
 }
 
 // 自动伸缩：高度 = 标题栏 + 内容区自然高度。窗口较矮时条目会被压缩，
 // 所以先把卡片临时撑到最大高度再量一次，量完立刻还原（同一帧内完成，不会闪烁）。
 async function applyAutoFit(attempt = 0) {
-  if (disposed || !card.value || (autoFit.value && !expanded.value) || !adaptiveHeight.value)
+  if (
+    disposed ||
+    openContextMenu.value ||
+    menuWindowSize ||
+    !card.value ||
+    collapsed.value ||
+    !adaptiveHeight.value
+  )
     return;
   const current = getCurrentWindow();
   const inner = await current.innerSize().catch(() => null);
@@ -193,11 +211,11 @@ async function restoreManualSize() {
 
 async function updateWindowHeight() {
   if (!card.value || disposed) return;
-  if (autoFit.value && !expanded.value) {
+  if (collapsed.value) {
     if (fitTimer) clearTimeout(fitTimer);
     const current = getCurrentWindow();
     const inner = await current.innerSize().catch(() => null);
-    if (!inner || disposed || expanded.value || !autoFit.value) return;
+    if (!inner || disposed || !collapsed.value) return;
     const scale = window.devicePixelRatio || 1;
     await current
       .setSize(new LogicalSize(inner.width / scale, (headerRef.value?.offsetHeight ?? 48) + 14))
@@ -208,6 +226,11 @@ async function updateWindowHeight() {
   } else {
     await restoreManualSize();
   }
+}
+
+function toggleCollapsed() {
+  manuallyCollapsed.value = !manuallyCollapsed.value;
+  void updateWindowHeight();
 }
 
 function expandCard() {
@@ -244,6 +267,7 @@ function scheduleCollapse() {
 }
 
 function scheduleGeometrySave() {
+  if (openContextMenu.value || menuWindowSize) return;
   if (geometryTimer) clearTimeout(geometryTimer);
   geometryTimer = setTimeout(async () => {
     if (settings?.desktop_cards?.allow_overlap === false) {
@@ -265,7 +289,7 @@ function scheduleGeometrySave() {
     // 自动伸缩时高度来自内容，不能覆盖用户之前保存的手动高度。
     const width = lastGeometry.width;
     const height =
-      adaptiveHeight.value || (autoFit.value && !expanded.value)
+      adaptiveHeight.value || collapsed.value
         ? (card.value?.height ?? lastGeometry.height)
         : lastGeometry.height;
     try {
@@ -374,7 +398,7 @@ function startItemPress(item: DesktopCardItem, event: PointerEvent) {
     pointer: event.pointerId,
     x: event.clientX,
     y: event.clientY,
-    element: gridRef.value ?? element,
+    element,
     ghost: null,
     offsetX: event.clientX - element.getBoundingClientRect().left,
     offsetY: event.clientY - element.getBoundingClientRect().top,
@@ -545,10 +569,60 @@ async function setInteractive(active: boolean) {
   }
 }
 
+function setContextMenu(id: string, open: boolean) {
+  if (open) {
+    if (geometryTimer) clearTimeout(geometryTimer);
+    openContextMenu.value = id;
+  } else if (openContextMenu.value === id) openContextMenu.value = null;
+  menuTransition = menuTransition
+    .then(async () => {
+      if (openContextMenu.value) {
+        if (!menuWindowSize) {
+          await setInteractive(true);
+          const size = await getCurrentWindow().innerSize();
+          const scale = window.devicePixelRatio || 1;
+          menuWindowSize = { width: size.width / scale, height: size.height / scale };
+          if (menuWindowSize.height < 260) {
+            if (sectionRef.value) sectionRef.value.style.height = `${menuWindowSize.height - 12}px`;
+            await getCurrentWindow().setSize(new LogicalSize(menuWindowSize.width, 260));
+          }
+        }
+      } else if (menuWindowSize) {
+        const size = menuWindowSize;
+        await getCurrentWindow().setSize(new LogicalSize(size.width, size.height));
+        if (sectionRef.value) sectionRef.value.style.height = '';
+        menuWindowSize = null;
+        if (!searchOpen.value && !renameOpen.value) await setInteractive(false);
+      }
+    })
+    .catch((e) => {
+      if (!disposed) error.value = String(e);
+    });
+}
+
+async function togglePin() {
+  if (pinChanging.value) return;
+  pinChanging.value = true;
+  try {
+    const next = !pinned.value;
+    await getCurrentWindow().setAlwaysOnTop(next);
+    pinned.value = next;
+    if (!next && !searchOpen.value && !renameOpen.value) await setInteractive(false);
+  } catch (e) {
+    if (!disposed) error.value = `切换置顶失败：${String(e)}`;
+  } finally {
+    pinChanging.value = false;
+  }
+}
+
 async function toggleSearch() {
   if (searchOpen.value) {
     closeSearch();
     return;
+  }
+  if (manuallyCollapsed.value && !autoFit.value) {
+    manuallyCollapsed.value = false;
+    await updateWindowHeight();
   }
   searchOpen.value = true;
   await setInteractive(true);
@@ -606,16 +680,6 @@ async function toggleLock() {
   }
 }
 
-async function resetPosition() {
-  if (!card.value) return;
-  try {
-    await api.resetDesktopCardPosition(card.value.id);
-    await loadCard();
-  } catch (e) {
-    error.value = String(e);
-  }
-}
-
 async function refreshSettings() {
   try {
     const next = (await api.bootstrap()).settings;
@@ -626,11 +690,12 @@ async function refreshSettings() {
     const nextAdaptiveHeight = next.desktop_cards?.adaptive_height !== false;
     const autoFitChanged = autoFit.value !== nextAutoFit;
     autoFit.value = nextAutoFit;
+    if (autoFitChanged) manuallyCollapsed.value = false;
     adaptiveHeight.value = nextAdaptiveHeight;
     itemView.value = next.desktop_cards?.item_view === 'list' ? 'list' : 'grid';
     itemIconSize.value = next.desktop_cards?.item_icon_size ?? 'medium';
     if (autoFitChanged || !nextAutoFit) expanded.value = !nextAutoFit;
-    if (!nextAutoFit && !nextAdaptiveHeight) void restoreManualSize();
+    if (!nextAutoFit && !nextAdaptiveHeight && !manuallyCollapsed.value) void restoreManualSize();
     applySettings(settings);
     await nextTick();
     void updateWindowHeight();
@@ -662,7 +727,7 @@ onMounted(async () => {
         lastGeometry.height = event.payload.height;
         scheduleGeometrySave();
         // 宽度变化会改变每行可放下的条目数，自动伸缩需要重新贴合高度。
-        if (adaptiveHeight.value && (!autoFit.value || expanded.value)) scheduleAutoFit();
+        if (adaptiveHeight.value && !collapsed.value) scheduleAutoFit();
       }),
       listen('lumo-cards-changed', () => void loadCard()),
       listen('lumo-settings-changed', () => void refreshSettings()),
@@ -678,7 +743,10 @@ onMounted(async () => {
         }
       }),
       current.onFocusChanged((event) => {
-        if (!event.payload && searchOpen.value) closeSearch();
+        if (!event.payload) {
+          if (searchOpen.value) closeSearch();
+          if (openContextMenu.value) setContextMenu(openContextMenu.value, false);
+        }
       }),
     ]);
     if (disposed) {
@@ -726,7 +794,7 @@ onUnmounted(() => {
 
 <template>
   <div class="h-dvh w-full p-1.5">
-    <ContextMenu>
+    <ContextMenu :open="openContextMenu === 'card'" @update:open="setContextMenu('card', $event)">
       <ContextMenuTrigger as-child>
         <section
           v-if="card"
@@ -742,7 +810,7 @@ onUnmounted(() => {
           <header
             ref="headerRef"
             class="flex h-12 shrink-0 select-none items-center gap-1.5 px-4"
-            :class="{ 'border-b border-border/60': !autoFit || expanded }"
+            :class="{ 'border-b border-border/60': !collapsed }"
             @pointerenter="expandCard"
             @pointerdown="startDrag"
           >
@@ -797,7 +865,7 @@ onUnmounted(() => {
                 /></Button>
               </template>
               <h1 v-else class="min-w-0 flex-1 truncate text-sm font-semibold">{{ card.title }}</h1>
-              <span class="shrink-0 text-sm text-muted-foreground">{{ card.items.length }} 项</span>
+              <span class="shrink-0 text-sm">{{ card.items.length }} 项</span>
               <Button
                 variant="ghost"
                 size="icon-sm"
@@ -807,9 +875,27 @@ onUnmounted(() => {
                 @click="toggleSearch"
                 ><Search
               /></Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                :aria-label="pinned ? '取消置顶' : '置顶卡片'"
+                :aria-pressed="pinned"
+                :disabled="pinChanging"
+                @click="togglePin"
+                ><component :is="pinned ? PinOff : Pin" :class="pinned ? 'text-primary' : ''"
+              /></Button>
+              <Button
+                v-if="!autoFit"
+                variant="ghost"
+                size="icon-sm"
+                :aria-label="manuallyCollapsed ? '展开卡片' : '折叠卡片'"
+                :aria-expanded="!manuallyCollapsed"
+                @click="toggleCollapsed"
+                ><component :is="manuallyCollapsed ? ChevronDown : ChevronUp"
+              /></Button>
               <DropdownMenu>
                 <DropdownMenuTrigger as-child
-                  ><Button variant="ghost" size="icon-sm" aria-label="更多操作" title="更多操作"
+                  ><Button variant="ghost" size="icon-sm" aria-label="更多操作"
                     ><Ellipsis
                   /></Button>
                 </DropdownMenuTrigger>
@@ -822,8 +908,8 @@ onUnmounted(() => {
                       card.locked ? '解锁位置' : '锁定位置'
                     }}</DropdownMenuItem
                   >
-                  <DropdownMenuItem @click="resetPosition"
-                    ><RotateCcw data-icon="inline-start" />重置位置</DropdownMenuItem
+                  <DropdownMenuItem @click="loadCard"
+                    ><RefreshCw data-icon="inline-start" />刷新</DropdownMenuItem
                   >
                   <DropdownMenuItem @click="openCardSettings"
                     ><LayoutGrid data-icon="inline-start" />打开设置</DropdownMenuItem
@@ -836,7 +922,7 @@ onUnmounted(() => {
               </DropdownMenu>
             </template>
           </header>
-          <div v-show="!autoFit || expanded" class="min-h-0 flex-1 overflow-hidden p-2.5">
+          <div v-show="!collapsed" class="min-h-0 flex-1 overflow-hidden p-2.5">
             <div
               v-if="!card.items.length"
               class="flex h-full flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border/70 p-4 text-center text-sm text-muted-foreground"
@@ -865,7 +951,12 @@ onUnmounted(() => {
               @pointercancel="endItemPointer"
             >
               <TransitionGroup name="card-items" tag="div" class="contents">
-                <ContextMenu v-for="item in filteredItems" :key="item.id">
+                <ContextMenu
+                  v-for="item in filteredItems"
+                  :key="item.id"
+                  :open="openContextMenu === item.id"
+                  @update:open="setContextMenu(item.id, $event)"
+                >
                   <ContextMenuTrigger as-child>
                     <div
                       class="group relative flex min-w-0 select-none items-center gap-1 rounded-lg border border-transparent p-2 transition-colors hover:border-border hover:bg-accent"
@@ -880,13 +971,13 @@ onUnmounted(() => {
                       ]"
                       :data-card-item="item.id"
                       @pointerdown="startItemPress(item, $event)"
+                      @dblclick="openItem(item)"
                       @dragstart.prevent
                     >
                       <button
                         class="flex min-w-0 w-full items-center gap-1"
                         :class="itemView === 'list' ? 'flex-row text-left' : 'flex-col'"
                         :aria-label="item.name"
-                        @dblclick="openItem(item)"
                         @keydown.enter.prevent="openItem(item)"
                       >
                         <img
@@ -934,41 +1025,19 @@ onUnmounted(() => {
                         v-if="item.missing && !item.managed"
                         class="flex flex-wrap justify-center gap-1 text-xs text-primary"
                       >
-                        <button @click="relocateItem(item, false)">选择文件</button>
-                        <button @click="relocateItem(item, true)">选择文件夹</button>
+                        <button @click="relocateItem(item, false)" @dblclick.stop>选择文件</button>
+                        <button @click="relocateItem(item, true)" @dblclick.stop>选择文件夹</button>
                       </div>
                     </div>
                   </ContextMenuTrigger>
-                  <ContextMenuContent>
+                  <ContextMenuContent class="max-h-none overflow-visible">
                     <ContextMenuItem @select="openItem(item)">打开</ContextMenuItem>
                     <ContextMenuItem
                       :disabled="item.kind === 'web' || item.missing"
                       @select="revealItem(item)"
-                      >打开所在位置</ContextMenuItem
+                      >打开文件原位置</ContextMenuItem
                     >
                     <ContextMenuItem @select="copyItem(item)">复制路径</ContextMenuItem>
-                    <ContextMenuItem
-                      :disabled="card.items[0]?.id === item.id"
-                      @select="
-                        moveItem(
-                          item,
-                          cardId,
-                          card.items[card.items.findIndex((entry) => entry.id === item.id) - 1]?.id,
-                        )
-                      "
-                      >向前移动</ContextMenuItem
-                    >
-                    <ContextMenuItem
-                      :disabled="card.items[card.items.length - 1]?.id === item.id"
-                      @select="
-                        moveItem(
-                          item,
-                          cardId,
-                          card.items[card.items.findIndex((entry) => entry.id === item.id) + 2]?.id,
-                        )
-                      "
-                      >向后移动</ContextMenuItem
-                    >
                     <ContextMenuSub v-if="destinations.length">
                       <ContextMenuSubTrigger>移动到其他卡片</ContextMenuSubTrigger>
                       <ContextMenuSubContent>
@@ -1000,7 +1069,7 @@ onUnmounted(() => {
             v-if="!card.locked"
             class="absolute z-10"
             :class="
-              adaptiveHeight || (autoFit && !expanded)
+              adaptiveHeight || collapsed
                 ? 'bottom-1/2 right-0 h-16 w-2 translate-y-1/2 cursor-ew-resize rounded-l bg-border/40'
                 : 'bottom-0 right-0 size-5 cursor-nwse-resize'
             "
@@ -1025,7 +1094,7 @@ onUnmounted(() => {
           />
         </section>
       </ContextMenuTrigger>
-      <ContextMenuContent v-if="card">
+      <ContextMenuContent v-if="card" class="max-h-none overflow-visible">
         <ContextMenuItem @select="addFilesToCard(false)">添加文件</ContextMenuItem>
         <ContextMenuItem @select="toggleLock">{{
           card.locked ? '解锁位置' : '锁定位置'

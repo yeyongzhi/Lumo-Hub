@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { listen } from '@tauri-apps/api/event';
-import { open } from '@tauri-apps/plugin-dialog';
+import { ask, open } from '@tauri-apps/plugin-dialog';
 import {
   AppWindow,
   ArrowDown,
@@ -139,6 +139,32 @@ async function chooseEditFiles() {
   ];
 }
 
+// 与拖入卡片共用一条处理管线：快捷方式复制进卡片目录（可选删除原件），其余创建卡片快捷方式。
+// explicitShortcuts=true 时才询问是否删除原快捷方式（「添加快捷方式」按钮或对话框流程）。
+async function addViaDropPipeline(cardId: string, paths: string[], explicitShortcuts = false) {
+  const shortcuts = paths.filter((path) => /\.(lnk|url)$/i.test(path));
+  const removeOriginal =
+    explicitShortcuts &&
+    shortcuts.length > 0 &&
+    (await ask(
+      `将 ${shortcuts.length} 个快捷方式复制到桌面卡片目录后，是否删除原快捷方式？\n选择“否”会保留原快捷方式。程序和文件本体不会删除。`,
+      {
+        title: '添加快捷方式',
+        kind: 'warning',
+        okLabel: '删除原快捷方式',
+        cancelLabel: '保留原快捷方式',
+      },
+    ));
+  return api.dropDesktopCardItems(cardId, paths, removeOriginal);
+}
+
+function dropResultMessage(prefix: string, result: { added: number; errors: string[] }) {
+  const summary = result.errors.length
+    ? `${prefix}已添加 ${result.added} 个条目，部分项目需要注意：\n${result.errors.join('\n')}`
+    : `${prefix}已添加 ${result.added} 个条目`;
+  return summary;
+}
+
 async function createCard() {
   if (busy.value) return;
   const title = createTitle.value.trim();
@@ -152,7 +178,11 @@ async function createCard() {
       createIconEnabled.value ? createEmoji.value : null,
     );
     if (createPaths.value.length) {
-      await api.addDesktopCardItems(created.id, createPaths.value);
+      const result = await addViaDropPipeline(created.id, createPaths.value, true);
+      createOpen.value = false;
+      store.notify(dropResultMessage('桌面卡片已创建。', result));
+      await store.reloadCards();
+      return;
     }
     createOpen.value = false;
     store.notify('桌面卡片已创建');
@@ -204,10 +234,13 @@ async function confirmRename() {
       completed.push('名称和图标');
     }
     step = '文件';
+    const notices: string[] = [];
     if (paths.length) {
-      await api.addDesktopCardItems(card.id, paths);
+      const result = await addViaDropPipeline(card.id, paths, true);
       editPaths.value = editPaths.value.filter((path) => !paths.includes(path));
       completed.push('文件');
+      if (result.added) notices.push(`已添加 ${result.added} 个条目`);
+      if (result.errors.length) notices.push(`部分项目需要注意：\n${result.errors.join('\n')}`);
     }
     step = '卡片外观';
     if (card.style.opacity !== opacity || card.style.icon_size !== iconSize) {
@@ -217,7 +250,7 @@ async function confirmRename() {
     }
     renameOpen.value = false;
     await store.reloadCards();
-    store.notify('卡片设置已更新');
+    store.notify(notices.length ? `卡片设置已更新，${notices.join('；')}` : '卡片设置已更新');
   } catch (error) {
     const saved = completed.length ? `已保存：${completed.join('、')}。` : '本次没有完成保存。';
     editSaveError.value = `${saved}${step}保存失败：${String(error)}。未完成的修改仍保留，可以调整后重试。`;
@@ -249,11 +282,39 @@ async function addFiles(card: DesktopCard) {
   const paths = Array.isArray(result) ? result : [result];
   if (!paths.length) return;
   try {
-    const added = await api.addDesktopCardItems(card.id, paths);
+    // 「添加文件」不触发删除原件询问：快捷方式仅复制，原文件保持不动。
+    const added = await addViaDropPipeline(card.id, paths, false);
     await store.reloadCards();
-    store.notify(added ? `已添加 ${added} 个条目` : '所选内容均已在卡片中');
+    store.notify(
+      added.errors.length
+        ? dropResultMessage('', added)
+        : added.added
+          ? `已添加 ${added.added} 个条目`
+          : '所选内容均已在卡片中',
+    );
   } catch (error) {
     store.notify(`添加条目失败：${String(error)}`);
+  }
+}
+
+async function addShortcuts(card: DesktopCard) {
+  const result = await open({ multiple: true });
+  if (!result) return;
+  const paths = Array.isArray(result) ? result : [result];
+  if (!paths.length) return;
+  try {
+    // 「添加快捷方式」按快捷方式流程处理：可选择删除桌面原快捷方式。
+    const added = await addViaDropPipeline(card.id, paths, true);
+    await store.reloadCards();
+    store.notify(
+      added.errors.length
+        ? dropResultMessage('', added)
+        : added.added
+          ? `已添加 ${added.added} 个条目`
+          : '所选内容均已在卡片中',
+    );
+  } catch (error) {
+    store.notify(`添加快捷方式失败：${String(error)}`);
   }
 }
 
@@ -752,24 +813,30 @@ async function openCardFolder() {
                   </DropdownMenu>
                   <Button size="sm" variant="ghost" @click="toggleBatch(card)">完成</Button>
                 </div>
-                <p
+                <div
                   v-if="!card.items.length"
-                  class="mt-3 rounded-lg border border-dashed border-border p-4 text-center text-sm text-muted-foreground"
+                  class="mt-3 flex justify-center gap-2 rounded-lg border border-dashed border-border px-4 py-6"
                 >
-                  桌面卡片还是空的：从桌面把文件拖进卡片，或
-                  <button class="text-primary underline underline-offset-2" @click="addFiles(card)">
-                    选择文件添加</button
-                  >。
-                </p>
-                <div v-if="card.items.length" class="mt-2 flex justify-end">
+                  <Button variant="outline" size="sm" @click="addFiles(card)">
+                    <Plus data-icon="inline-start" />添加文件
+                  </Button>
+                  <Button variant="outline" size="sm" @click="addShortcuts(card)">
+                    <Plus data-icon="inline-start" />添加快捷方式
+                  </Button>
+                </div>
+                <div v-if="card.items.length" class="mt-2 flex justify-end gap-2">
                   <Button variant="outline" size="sm" @click="addFiles(card)"
                     ><Plus data-icon="inline-start" />添加文件</Button
+                  >
+                  <Button variant="outline" size="sm" @click="addShortcuts(card)"
+                    ><Plus data-icon="inline-start" />添加快捷方式</Button
                   >
                 </div>
               </Card>
             </ContextMenuTrigger>
             <ContextMenuContent>
               <ContextMenuItem @select="addFiles(card)">添加文件</ContextMenuItem>
+              <ContextMenuItem @select="addShortcuts(card)">添加快捷方式</ContextMenuItem>
               <ContextMenuItem @select="startRename(card)">编辑卡片</ContextMenuItem>
               <ContextMenuItem @select="toggleBatch(card)">批量管理条目</ContextMenuItem>
               <ContextMenuItem
@@ -788,7 +855,9 @@ async function openCardFolder() {
       <DialogContent class="max-h-[90vh] overflow-y-auto sm:max-w-md">
         <DialogHeader>
           <DialogTitle>新建桌面卡片</DialogTitle>
-          <DialogDescription>填写卡片名称，也可以选择要添加到卡片的文件。</DialogDescription>
+          <DialogDescription>
+            填写卡片名称，也可以选择要添加到卡片的文件。支持多选，处理方式与拖入卡片一致。
+          </DialogDescription>
         </DialogHeader>
         <div class="space-y-5">
           <div class="space-y-2">
@@ -810,7 +879,9 @@ async function openCardFolder() {
               文件 <span class="font-normal text-muted-foreground">（可选）</span>
             </p>
             <div class="flex items-center gap-2">
-              <Button variant="outline" type="button" @click="chooseCreateFiles">选择文件</Button>
+              <Button variant="outline" type="button" @click="chooseCreateFiles"
+                >选择文件（可多选）</Button
+              >
               <span class="min-w-0 truncate text-sm text-muted-foreground">
                 {{ createPaths.length ? `已选择 ${createPaths.length} 个文件` : '未选择文件' }}
               </span>
@@ -897,7 +968,9 @@ async function openCardFolder() {
       >
         <DialogHeader>
           <DialogTitle>编辑桌面卡片</DialogTitle>
-          <DialogDescription>修改卡片名称、标题栏标识与桌面卡片外观。</DialogDescription>
+          <DialogDescription>
+            修改卡片名称、标题栏标识与桌面卡片外观，也可以追加文件（可多选）。
+          </DialogDescription>
         </DialogHeader>
         <fieldset :disabled="busy" class="min-w-0 space-y-5">
           <div class="space-y-2">
@@ -918,7 +991,9 @@ async function openCardFolder() {
               文件 <span class="font-normal text-muted-foreground">（可选）</span>
             </p>
             <div class="flex items-center gap-2">
-              <Button variant="outline" type="button" @click="chooseEditFiles">选择文件</Button>
+              <Button variant="outline" type="button" @click="chooseEditFiles"
+                >选择文件（可多选）</Button
+              >
               <span class="min-w-0 truncate text-sm text-muted-foreground">{{
                 editPaths.length ? `已选择 ${editPaths.length} 个文件` : '可继续添加文件'
               }}</span>

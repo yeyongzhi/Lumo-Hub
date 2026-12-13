@@ -38,7 +38,7 @@ function chooseEmoji(value: string) {
       <TabsTrigger value="emoji">Emoji</TabsTrigger>
     </TabsList>
     <TabsContent value="icon">
-      <div class="grid grid-cols-5 gap-2">
+      <div class="grid max-h-48 grid-cols-5 gap-2 overflow-y-auto pr-1">
         <button
           v-for="option in desktopCardIconOptions"
           :key="option.value"
@@ -56,7 +56,7 @@ function chooseEmoji(value: string) {
       </div>
     </TabsContent>
     <TabsContent value="emoji">
-      <div class="grid grid-cols-10 gap-1.5">
+      <div class="grid max-h-48 grid-cols-10 gap-1.5 overflow-y-auto pr-1">
         <button
           v-for="option in desktopCardEmojiOptions"
           :key="option"
