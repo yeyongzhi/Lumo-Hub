@@ -136,7 +136,10 @@ pub struct DesktopCardItemView {
     pub kind: String,
     pub icon_data: Option<String>,
     pub missing: bool,
+    /// 快捷方式存在但无法解析出目标：状态“无法确认”，与“失效”区分。
+    pub unresolved: bool,
     pub managed: bool,
+    pub can_relocate: bool,
     pub recovery_state: String,
     pub original_path: Option<String>,
 }
@@ -201,45 +204,71 @@ fn with_cards<T>(
     Ok(result)
 }
 
-fn card_view(card: &DesktopCard, data_dir: &Path) -> DesktopCardView {
+fn card_view(
+    card: &DesktopCard,
+    data_dir: &Path,
+    links: &std::collections::HashMap<String, app_scan::Shortcut>,
+) -> DesktopCardView {
     let items = card
         .items
         .iter()
-        .map(|item| DesktopCardItemView {
-            id: item.id.clone(),
-            name: item.name.clone(),
-            target: effective_target(item).to_string(),
-            kind: item.kind.clone(),
-            missing: item.kind != "web" && !Path::new(effective_target(item)).exists(),
-            managed: item.original_path.is_some(),
-            recovery_state: if item.original_path.is_none() {
-                "reference".into()
-            } else if Path::new(&item.target).exists() {
-                if item
+        .map(|item| {
+            let target = effective_target(item).to_string();
+            // 路径不存在 → missing（失效）；快捷方式无法解析 → unresolved（无法确认）。
+            // 解析失败不会自动删除条目，仅提示用户确认。
+            let (missing, unresolved) = if item.kind == "web" {
+                (false, false)
+            } else if Path::new(&target)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+            {
+                match links.get(&app_scan::path_key(&target)) {
+                    Some(link) if !link.target.is_empty() => {
+                        (!Path::new(&link.target).exists(), false)
+                    }
+                    _ => (false, true),
+                }
+            } else {
+                (!Path::new(&target).exists(), false)
+            };
+            DesktopCardItemView {
+                id: item.id.clone(),
+                name: item.name.clone(),
+                target,
+                kind: item.kind.clone(),
+                missing,
+                unresolved,
+                managed: item.original_path.is_some(),
+                can_relocate: item.original_path.is_none() && !item.owned_shortcut,
+                recovery_state: if item.original_path.is_none() {
+                    "reference".into()
+                } else if Path::new(&item.target).exists() {
+                    if item
+                        .original_path
+                        .as_deref()
+                        .is_some_and(|path| Path::new(path).exists())
+                    {
+                        "conflict".into()
+                    } else {
+                        "stored".into()
+                    }
+                } else if item
                     .original_path
                     .as_deref()
                     .is_some_and(|path| Path::new(path).exists())
                 {
-                    "conflict".into()
+                    "interrupted".into()
                 } else {
-                    "stored".into()
-                }
-            } else if item
-                .original_path
-                .as_deref()
-                .is_some_and(|path| Path::new(path).exists())
-            {
-                "interrupted".into()
-            } else {
-                "missing".into()
-            },
-            original_path: item.original_path.clone(),
-            icon_data: item
-                .icon_path
-                .as_deref()
-                .and_then(|path| commands::saved_icon_path(data_dir, path))
-                .and_then(|path| fs::read(path).ok())
-                .map(|bytes| app_icon::data_url(&bytes)),
+                    "missing".into()
+                },
+                original_path: item.original_path.clone(),
+                icon_data: item
+                    .icon_path
+                    .as_deref()
+                    .and_then(|path| commands::saved_icon_path(data_dir, path))
+                    .and_then(|path| fs::read(path).ok())
+                    .map(|bytes| app_icon::data_url(&bytes)),
+            }
         })
         .collect();
     DesktopCardView {
@@ -521,8 +550,34 @@ pub fn desktop_cards_open_storage_folder(app: AppHandle) -> Result<String, Strin
     Ok(folder.to_string_lossy().into_owned())
 }
 
+/// 一次性解析这批卡片里的全部快捷方式，避免每个条目重复调用 PowerShell。
+fn resolve_card_shortcuts(
+    cards: &[DesktopCard],
+) -> std::collections::HashMap<String, app_scan::Shortcut> {
+    let paths: Vec<String> = cards
+        .iter()
+        .flat_map(|card| card.items.iter())
+        .filter(|item| item.kind != "web")
+        .map(|item| effective_target(item).to_string())
+        .filter(|target| {
+            Path::new(target)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+        })
+        .collect();
+    if paths.is_empty() {
+        return Default::default();
+    }
+    // 解析失败按“无法确认”处理，不影响列表展示。
+    app_scan::resolve_shortcuts(&paths).unwrap_or_default()
+}
+
 fn card_views(cards: &[DesktopCard], data_dir: &Path) -> Vec<DesktopCardView> {
-    cards.iter().map(|card| card_view(card, data_dir)).collect()
+    let links = resolve_card_shortcuts(cards);
+    cards
+        .iter()
+        .map(|card| card_view(card, data_dir, &links))
+        .collect()
 }
 
 #[derive(Default)]
@@ -578,7 +633,8 @@ pub async fn desktop_cards_get(
             id: card.id,
             title: card.title,
         }).collect();
-        Ok((card_view(&card, &data_dir), destinations))
+        let links = resolve_card_shortcuts(std::slice::from_ref(&card));
+        Ok((card_view(&card, &data_dir, &links), destinations))
     }).await.map_err(|e| e.to_string())?
 }
 
@@ -699,7 +755,8 @@ pub fn desktop_cards_create(
     })?;
     spawn_sync(&app);
     emit_changed(&app);
-    Ok(card_view(&card, &data_dir))
+    let links = resolve_card_shortcuts(std::slice::from_ref(&card));
+    Ok(card_view(&card, &data_dir, &links))
 }
 
 #[tauri::command]
@@ -2255,12 +2312,37 @@ mod tests {
         fs::write(&path, "data").unwrap();
         let mut card = sample_card("card-1");
         card.items[0].target = path.to_string_lossy().into_owned();
-        assert!(!card_view(&card, &folder.0).items[0].missing);
+        assert!(!card_view(&card, &folder.0, &Default::default()).items[0].missing);
+        assert!(card_view(&card, &folder.0, &Default::default()).items[0].can_relocate);
+        card.items[0].owned_shortcut = true;
+        assert!(!card_view(&card, &folder.0, &Default::default()).items[0].can_relocate);
+        card.items[0].owned_shortcut = false;
+        card.items[0].original_path = Some("legacy".into());
+        assert!(!card_view(&card, &folder.0, &Default::default()).items[0].can_relocate);
+        card.items[0].original_path = None;
         fs::remove_file(path).unwrap();
-        assert!(card_view(&card, &folder.0).items[0].missing);
+        assert!(card_view(&card, &folder.0, &Default::default()).items[0].missing);
         card.items[0].kind = "web".into();
         card.items[0].target = "https://example.com".into();
-        assert!(!card_view(&card, &folder.0).items[0].missing);
+        assert!(!card_view(&card, &folder.0, &Default::default()).items[0].missing);
+    }
+
+    #[test]
+    fn lnk_items_without_resolution_are_unresolved_not_missing() {
+        // 快捷方式存在但尚未解析（或解析失败）：状态为“无法确认”，不算“失效”。
+        let folder = Folder::new();
+        let lnk = folder.0.join("app.lnk");
+        fs::write(&lnk, b"stub").unwrap();
+        let mut card = sample_card("card-1");
+        card.items[0].target = lnk.to_string_lossy().into_owned();
+        let view = card_view(&card, &folder.0, &Default::default());
+        assert!(view.items[0].unresolved);
+        assert!(!view.items[0].missing);
+        // 同一条目指向普通文件时按路径判断。
+        card.items[0].target = folder.0.join("absent.txt").to_string_lossy().into_owned();
+        let view = card_view(&card, &folder.0, &Default::default());
+        assert!(!view.items[0].unresolved);
+        assert!(view.items[0].missing);
     }
 
     #[test]

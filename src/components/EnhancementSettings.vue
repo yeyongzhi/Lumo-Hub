@@ -483,6 +483,13 @@ async function backupOptions(value: Partial<typeof store.settings.auto_backup>) 
     /* Best-effort platform operation; no state change on failure. */
   }
 }
+async function openBackupFolder() {
+  try {
+    await api.openBackupFolder();
+  } catch (e) {
+    store.notify(`无法打开备份目录：${String(e)}`);
+  }
+}
 async function backupNow() {
   backupBusy.value = true;
   try {
@@ -802,7 +809,8 @@ function date(value: string | null) {
         ></Field
       >
       <p class="text-sm text-muted-foreground">
-        最近备份：{{ date(status?.last_backup ?? null) }} · {{ status?.count ?? 0 }} 份
+        最近备份文件：{{ date(status?.last_backup ?? null) }} ·
+        {{ status?.count ?? 0 }} 份（文件存在不代表已通过完整性检查）
       </p>
       <p class="break-all text-xs text-muted-foreground">{{ status?.directory }}</p>
       <p v-if="backupError || status?.error" class="text-sm text-destructive" role="alert">
@@ -815,8 +823,17 @@ function date(value: string | null) {
         <Button variant="outline" :disabled="backupBusy" @click="backupNow">{{
           backupBusy ? '正在备份…' : '立即备份'
         }}</Button
+        ><Button variant="outline" :disabled="backupBusy" @click="openBackupFolder"
+          >打开备份目录</Button
         ><Button variant="outline" :disabled="backupBusy" @click="emit('restoreBackup')"
           >选择备份恢复</Button
+        >
+        <Button
+          v-if="backupError || status?.error"
+          variant="outline"
+          :disabled="backupBusy"
+          @click="backupNow"
+          >重试备份</Button
         >
       </div></FieldGroup
     >

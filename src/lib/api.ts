@@ -8,6 +8,9 @@ import type {
   Countdown,
   DesktopCard,
   DesktopCardStyle,
+  LaunchSet,
+  LaunchSetInput,
+  LaunchSetLaunchResult,
   Note,
   Resource,
   ResourceGroup,
@@ -16,6 +19,7 @@ import type {
   Sticky,
   TrashItem,
   BackupStatus,
+  BackupInspection,
 } from './types';
 
 export const api = {
@@ -110,8 +114,16 @@ export const api = {
   importCandidates: (candidates: ScanCandidate[]) =>
     invoke<number>('import_scan_candidates', { candidates }),
   launchResource: (id: string) => invoke<string>('launch_resource', { id }),
+  launchResourceElevated: (id: string) => invoke<string>('launch_resource_elevated', { id }),
   relocateResource: (id: string, target: string) =>
     invoke<void>('relocate_resource', { id, target }),
+  listLaunchSets: () => invoke<LaunchSet[]>('list_launch_sets'),
+  createLaunchSet: (value: LaunchSetInput) => invoke<LaunchSet>('create_launch_set', { value }),
+  updateLaunchSet: (id: string, value: LaunchSetInput) =>
+    invoke<LaunchSet>('update_launch_set', { id, value }),
+  duplicateLaunchSet: (id: string) => invoke<LaunchSet>('duplicate_launch_set', { id }),
+  deleteLaunchSet: (id: string) => invoke<void>('delete_launch_set', { id }),
+  launchLaunchSet: (id: string) => invoke<LaunchSetLaunchResult>('launch_launch_set', { id }),
   search: async (query: string): Promise<SearchResult[]> =>
     rankSearchResults(
       [
@@ -128,6 +140,8 @@ export const api = {
   moveDataDirectory: (newPath: string) => invoke<BootstrapInfo>('move_data_directory', { newPath }),
   restoreDefaultDataDirectory: () => invoke<BootstrapInfo>('restore_default_data_directory'),
   exportBackup: (destination: string) => invoke<void>('export_backup', { destination }),
+  inspectBackup: (source: string) => invoke<BackupInspection>('inspect_backup', { source }),
+  openBackupFolder: () => invoke<string>('open_backup_folder'),
   restoreBackup: (source: string) => invoke<void>('restore_backup', { source }),
   listDesktopCards: () => invoke<DesktopCard[]>('desktop_cards_list'),
   getDesktopCard: (id: string) =>

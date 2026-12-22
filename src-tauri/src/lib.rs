@@ -20,14 +20,19 @@ mod app_icon;
 mod app_scan;
 mod commands;
 mod db;
+mod launch_sets;
 mod models;
 mod storage;
 
 use models::AppSettings;
 use rusqlite::Connection;
 use std::{
+    collections::HashSet,
     path::PathBuf,
-    sync::{atomic::AtomicBool, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
 };
 use tauri::{Emitter, Manager};
 
@@ -42,14 +47,91 @@ pub struct AppState {
     pub shortcut_error: Mutex<Option<String>>,
     pub shortcut_capture: Mutex<Option<launcher::ShortcutCapture>>,
     pub backup_error: Mutex<Option<String>>,
+    pub launching_sets: Mutex<HashSet<String>>,
+}
+
+static AUTOSTART_LAUNCH_DISPATCHED: AtomicBool = AtomicBool::new(false);
+
+// 启动耗时打点：性能基线测量用，仅调试构建输出（lumo-startup <阶段> <毫秒>）。
+#[cfg(debug_assertions)]
+static START_TIME: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+#[cfg(debug_assertions)]
+pub(crate) fn startup_log(stage: &str) {
+    if let Some(start) = START_TIME.get() {
+        eprintln!("lumo-startup {stage} {}ms", start.elapsed().as_millis());
+    }
+}
+#[cfg(not(debug_assertions))]
+pub(crate) fn startup_log(_stage: &str) {}
+
+/// 登录自启动触发：数据就绪且无恢复错误时，在后台启动所有启用自启动的应用组。
+/// 冷启动与已运行实例收到 --autostart 都会调度，进程内防重保证同一次登录只执行一次。
+pub fn schedule_autostart_launch(app: &tauri::AppHandle) {
+    if AUTOSTART_LAUNCH_DISPATCHED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // 等待应用状态就绪（最多约 15 秒）；正常情况下 setup 同步创建状态，立即就绪。
+        let state = {
+            let mut waited = 0_u32;
+            loop {
+                if let Some(state) = app.try_state::<AppState>() {
+                    break Some(state);
+                }
+                if waited >= 15_000 {
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                waited += 200;
+            }
+        };
+        let Some(state) = state else {
+            eprintln!("应用状态未就绪，本次登录跳过应用组自启动。");
+            return;
+        };
+        // 恢复错误或数据库不可用时禁止执行组启动。
+        if state
+            .recovery_error
+            .lock()
+            .map(|error| error.is_some())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let failures = launch_sets::launch_enabled_sets(&app, &state);
+        if failures.is_empty() {
+            return;
+        }
+        let summary = failures.join("\n");
+        let _ = app.emit("lumo-launch-sets-autostart-result", summary.clone());
+        if let Err(error) =
+            crate::notifications::send(&app, "Lumo 应用组开机启动", &format!("部分成员未能启动：{summary}"))
+        {
+            eprintln!("应用组开机启动失败通知不可用：{error}");
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            // 登录自启触发的第二个实例保持静默，不把主面板拉到前台。
-            if argv.iter().any(|arg| arg == "--autostart") { return; }
+    #[cfg(debug_assertions)]
+    let _ = START_TIME.set(std::time::Instant::now());
+    // 调试构建可用 LUMO_HUB_NO_SINGLE_INSTANCE 跳过单实例（性能测量用）；正常构建保持单实例。
+    #[cfg(debug_assertions)]
+    let disable_single_instance = std::env::var("LUMO_HUB_NO_SINGLE_INSTANCE")
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false);
+    #[cfg(not(debug_assertions))]
+    let disable_single_instance = false;
+    let mut builder = tauri::Builder::default();
+    if !disable_single_instance {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            // 登录自启触发的第二个实例保持静默，并把组启动调度交给已运行实例执行一次。
+            if argv.iter().any(|arg| arg == "--autostart") {
+                schedule_autostart_launch(app);
+                return;
+            }
             let minimal=app.try_state::<AppState>().and_then(|state|state.settings.lock().ok().map(|s|s.launcher.minimal_mode)).unwrap_or(false);
             if minimal && !argv.iter().any(|arg|arg=="--clean-uninstall") {
                 let app=app.clone(); tauri::async_runtime::spawn_blocking(move||{let _=launcher::show(&app);});
@@ -65,7 +147,9 @@ pub fn run() {
                 }
                 let _ = app.emit("lumo-clean-uninstall", ());
             }
-        }))
+        }));
+    }
+    builder
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app,shortcut,event| {
             if event.state() != tauri_plugin_global_shortcut::ShortcutState::Pressed { return; }
             if let Some(state) = app.try_state::<AppState>() {
@@ -101,6 +185,7 @@ pub fn run() {
             } else {
                 Err("需要恢复数据目录".to_string())
             };
+            startup_log("paths-resolved");
             let (connection, settings) = match database {
                 Ok(mut connection) => { let mut settings=storage::load_settings(&paths.data_dir); note_files::migrate(&paths.data_dir,&mut connection,&settings).map_err(std::io::Error::other)?; note_files::load_tags(&paths.data_dir,&mut settings).map_err(std::io::Error::other)?; storage::save_settings(&paths.data_dir,&settings).map_err(std::io::Error::other)?; (connection,settings) },
                 Err(error) => {
@@ -123,14 +208,23 @@ pub fn run() {
         paths,
         settings: Mutex::new(settings),
         shortcut_error: Mutex::new(None), shortcut_capture: Mutex::new(None), backup_error: Mutex::new(None),
+        launching_sets: Mutex::new(HashSet::new()),
     });
+            startup_log("db-ready");
             app.manage(home_metrics::MetricsState::default());
             app.manage(desktop_cards::CardWindowState::default());
             builtin_tools::start(app.handle().clone());
             desktop::setup(app.handle()).map_err(std::io::Error::other)?;
-            // 旧版本写入的自启动命令不带 --autostart，升级后统一重写一次。
-            if app.try_state::<AppState>().is_some_and(|state| state.settings.lock().map(|s| s.product.autostart).unwrap_or(false)) {
-                let _ = desktop::autostart(true);
+            startup_log("main-window-shown");
+            // 统一协调开机自启动：Lumo 设置与应用组共同决定 Run 项；旧版本写入的命令格式也会在此重写。
+            if let Some(state) = app.try_state::<AppState>() {
+                if let Err(error) = desktop::coordinate_autostart(&state) {
+                    eprintln!("开机自启动状态协调失败：{error}");
+                    let _ = app.emit("lumo-autostart-error", error);
+                }
+            }
+            if desktop::is_autostart_launch() {
+                schedule_autostart_launch(app.handle());
             }
             reminders::start(app.handle().clone());
             automatic_backup::start(app.handle().clone());
@@ -154,6 +248,7 @@ pub fn run() {
             launcher::show_launcher, launcher::hide_launcher, launcher::open_startup_view, launcher::open_main_page, launcher::configure_launcher, launcher::set_shortcut_capture, launcher::launcher_status,
             automatic_backup::run_auto_backup, automatic_backup::auto_backup_status,
             library_actions::resource_health, library_actions::reveal_resource, library_actions::batch_resources,
+            library_actions::launch_resource_elevated,
             commands::bootstrap_state,
             commands::recover_data_directory,
             commands::clean_uninstall,
@@ -189,6 +284,12 @@ pub fn run() {
             commands::import_scan_candidates,
             commands::launch_resource,
             commands::launch_common,
+            launch_sets::list_launch_sets,
+            launch_sets::create_launch_set,
+            launch_sets::update_launch_set,
+            launch_sets::duplicate_launch_set,
+            launch_sets::delete_launch_set,
+            launch_sets::launch_launch_set,
             home_feeds::fetch_home_feed,
             commands::common_launcher_icons,
             commands::relocate_resource,
@@ -196,6 +297,8 @@ pub fn run() {
             commands::move_data_directory,
             commands::restore_default_data_directory,
             backup::export_backup,
+            backup::inspect_backup,
+            backup::open_backup_folder,
             backup::restore_backup,
             desktop_cards::desktop_cards_list,
             desktop_cards::desktop_cards_get,

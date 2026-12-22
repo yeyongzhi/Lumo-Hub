@@ -95,6 +95,26 @@ mod layout_tests {
     use super::*;
 
     #[test]
+    fn launch_set_input_icon_is_three_state() {
+        let keep: LaunchSetInput = serde_json::from_str(r#"{"name":"组"}"#).unwrap();
+        assert_eq!(keep.icon_data, None);
+        let clear: LaunchSetInput = serde_json::from_str(r#"{"name":"组","icon_data":null}"#).unwrap();
+        assert_eq!(clear.icon_data, Some(None));
+        let replace: LaunchSetInput = serde_json::from_str(r#"{"name":"组","icon_data":"data:image/png;base64,AAA"}"#).unwrap();
+        assert!(replace.icon_data.is_some_and(|icon| icon.is_some()));
+        let defaults: LaunchSetInput = serde_json::from_str(r#"{"name":"组"}"#).unwrap();
+        assert!(defaults.items.is_empty());
+        assert!(!defaults.autostart && !defaults.is_favorite);
+        let items: LaunchSetInput = serde_json::from_str(
+            r#"{"name":"组","items":[{"resource_id":"r1"},{"resource_id":null,"name_snapshot":"旧项","enabled":false}]}"#,
+        )
+        .unwrap();
+        assert!(items.items[0].enabled);
+        assert!(!items.items[1].enabled);
+        assert_eq!(items.items[1].name_snapshot, "旧项");
+    }
+
+    #[test]
     fn previous_settings_receive_default_home_modules() {
         let settings: AppSettings = serde_json::from_str(r#"{"theme_mode":"dark","accent":"violet","font_size":14,"welcome_completed":true}"#).unwrap();
         assert_eq!(settings.home_layout.len(), 5);
@@ -239,6 +259,85 @@ pub struct ResourceGroup {
     pub sort_order: i64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LaunchSetItem {
+    pub id: String,
+    pub set_id: String,
+    pub resource_id: Option<String>,
+    pub name_snapshot: String,
+    pub sort_order: i64,
+    pub enabled: bool,
+    /// 左连接资源得到的当前名称；为 None 表示成员已失效（资源被移除）。
+    #[serde(default)]
+    pub resource_name: Option<String>,
+    #[serde(default)]
+    pub resource_kind: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LaunchSet {
+    pub id: String,
+    pub name: String,
+    pub icon_path: Option<String>,
+    /// 读取时按 icon_path 装入的 data URL，便于前端直接展示。
+    #[serde(default)]
+    pub icon_data: Option<String>,
+    pub description: String,
+    pub is_favorite: bool,
+    pub autostart: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub items: Vec<LaunchSetItem>,
+}
+
+#[derive(Deserialize)]
+pub struct LaunchSetItemInput {
+    pub resource_id: Option<String>,
+    #[serde(default)]
+    pub name_snapshot: String,
+    #[serde(default = "launch_set_item_enabled_default")]
+    pub enabled: bool,
+}
+fn launch_set_item_enabled_default() -> bool { true }
+
+#[derive(Deserialize)]
+pub struct LaunchSetInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub autostart: bool,
+    #[serde(default)]
+    pub items: Vec<LaunchSetItemInput>,
+    /// 三态：缺省 = 保留现有图标，null = 清除，字符串 = 替换为该 PNG data URL。
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub icon_data: Option<Option<String>>,
+}
+
+fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(serde::Deserialize::deserialize(de)?))
+}
+
+#[derive(Clone, Serialize)]
+pub struct LaunchSetFailure {
+    pub name: String,
+    pub error: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct LaunchSetLaunchResult {
+    pub total: usize,
+    pub launched: Vec<String>,
+    pub failed: Vec<LaunchSetFailure>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ScanCandidate {
     #[serde(default)] pub imported: bool,
@@ -267,6 +366,9 @@ pub struct SearchResult {
     pub title: String,
     pub subtitle: String,
     pub kind: String,
+    /// 匹配等级（0=名称完全匹配…5=路径命中），仅用于后端排序，不序列化到前端。
+    #[serde(skip)]
+    pub level: u32,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

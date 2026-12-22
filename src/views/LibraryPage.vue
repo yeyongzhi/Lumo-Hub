@@ -1,8 +1,11 @@
 <script setup lang="ts">
 import { cn } from '@/lib/utils';
-import { fixedResourceIds } from '@/lib/launcher-preferences';
+import { fixedLaunchSetIds, fixedResourceIds } from '@/lib/launcher-preferences';
 import LibraryManagement from '@/components/LibraryManagement.vue';
 import GroupManagement from '@/components/GroupManagement.vue';
+import LaunchSetEditor from '@/components/LaunchSetEditor.vue';
+import SearchHighlight from '@/components/SearchHighlight.vue';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   resourceImage,
@@ -44,6 +47,8 @@ import {
   FolderCog,
   Globe,
   Heart,
+  Layers,
+  FolderX,
   Pencil,
   Plus,
   RefreshCw,
@@ -94,7 +99,7 @@ import {
 import ConfirmDialog from '@/components/ui/ConfirmDialog.vue';
 import { api } from '@/lib/api';
 import { useWorkspaceStore } from '@/stores/workspace';
-import type { Resource, ResourceKind, ScanCandidate } from '@/lib/types';
+import type { LaunchSet, Resource, ResourceKind, ScanCandidate } from '@/lib/types';
 
 const store = useWorkspaceStore();
 const commonDialogOpen = ref(false),
@@ -710,6 +715,119 @@ async function refreshHealth() {
     store.notify(String(e));
   }
 }
+const fixedSetIds = computed(() => fixedLaunchSetIds(store.settings.client));
+const launchingSets = reactive(new Set<string>());
+const setEditorOpen = ref(false);
+const setEditingId = ref('');
+const setDeleteOpen = ref(false);
+const setDeleteBusy = ref(false);
+const setDeleteTarget = ref<LaunchSet | null>(null);
+function setLaunchable(set: LaunchSet) {
+  return set.items.some((item) => item.enabled && item.resource_id);
+}
+const shownSets = computed(() => {
+  if (!['all', 'sets'].includes(activeFilter.value)) return [];
+  const keyword = query.value.trim().toLocaleLowerCase();
+  const list = store.launchSets.filter(
+    (set) =>
+      !keyword ||
+      set.name.toLocaleLowerCase().includes(keyword) ||
+      set.description.toLocaleLowerCase().includes(keyword),
+  );
+  return [...list].sort(
+    (a, b) => Number(b.is_favorite) - Number(a.is_favorite) || a.name.localeCompare(b.name),
+  );
+});
+function setMemberPreview(set: LaunchSet) {
+  return set.items.slice(0, 4).map((item) => {
+    const resource = item.resource_id
+      ? store.resources.find((candidate) => candidate.id === item.resource_id)
+      : undefined;
+    return {
+      id: item.id,
+      image: resource ? resourceImage(store.settings.client, resource) : null,
+      name: resource?.name ?? item.name_snapshot,
+      invalid: !resource,
+    };
+  });
+}
+function newSet() {
+  setEditingId.value = '';
+  setEditorOpen.value = true;
+}
+// 快捷面板“在应用库中编辑”通过事件定位到具体应用组。
+let removeEditSetListener: (() => void) | undefined;
+function editSet(set: LaunchSet) {
+  setEditingId.value = set.id;
+  setEditorOpen.value = true;
+}
+async function launchSet(set: LaunchSet) {
+  if (launchingSets.has(set.id)) return;
+  launchingSets.add(set.id);
+  try {
+    const result = await api.launchLaunchSet(set.id);
+    // 单项失败继续其他项；全部成功时不额外弹窗。
+    if (result.failed.length) {
+      const detail = result.failed
+        .map((failure) => `${failure.name}（${failure.error}）`)
+        .join('；');
+      store.notify(
+        `应用组「${set.name}」已启动 ${result.launched.length}/${result.total} 项；未能启动：${detail}`,
+      );
+    }
+  } catch (error) {
+    store.notify(String(error));
+  } finally {
+    launchingSets.delete(set.id);
+  }
+}
+async function copySet(set: LaunchSet) {
+  try {
+    await api.duplicateLaunchSet(set.id);
+    await store.reloadLaunchSets();
+    store.notify('应用组已复制，副本的开机自启动保持关闭');
+  } catch (error) {
+    store.notify(String(error));
+  }
+}
+async function toggleSetFixed(set: LaunchSet, enabled: boolean) {
+  try {
+    await store.saveClient(
+      'lumo-launcher-fixed-sets',
+      enabled
+        ? [...new Set([...fixedSetIds.value, set.id])]
+        : fixedSetIds.value.filter((id) => id !== set.id),
+    );
+  } catch (error) {
+    store.notify(String(error));
+  }
+}
+function requestRemoveSet(set: LaunchSet) {
+  setDeleteTarget.value = set;
+  setDeleteOpen.value = true;
+}
+async function confirmRemoveSet() {
+  const target = setDeleteTarget.value;
+  if (!target || setDeleteBusy.value) return;
+  setDeleteBusy.value = true;
+  try {
+    await api.deleteLaunchSet(target.id);
+    await store.reloadLaunchSets();
+    if (fixedSetIds.value.includes(target.id)) {
+      await store.saveClient(
+        'lumo-launcher-fixed-sets',
+        fixedSetIds.value.filter((id) => id !== target.id),
+      );
+    }
+    store.notify('应用组已删除；启动项与原始文件不受影响');
+  } catch (error) {
+    store.notify(String(error));
+  } finally {
+    setDeleteBusy.value = false;
+    setDeleteOpen.value = false;
+    setDeleteTarget.value = null;
+  }
+}
 const showForm = ref(false);
 const editingId = ref('');
 const groupManagerOpen = ref(false);
@@ -854,6 +972,7 @@ const categoryCounts = computed<Record<string, number>>(() => {
     favorites: items.filter((item) => item.is_favorite).length,
     common,
     pinned: items.filter((item) => fixedIds.value.includes(item.id)).length,
+    sets: store.launchSets.length,
   };
 });
 function categoryCount(id: string) {
@@ -865,6 +984,7 @@ const filters = [
   { id: 'app', label: '应用', icon: AppWindow },
   { id: 'web', label: '网页', icon: Globe },
   { id: 'file', label: '文件', icon: FileText },
+  { id: 'sets', label: '应用组', icon: Layers },
 ] as const;
 watch(
   () => store.searchTarget,
@@ -1016,6 +1136,16 @@ function newLibraryItem() {
 }
 onMounted(() => window.addEventListener('lumo-new', newLibraryItem));
 onUnmounted(() => window.removeEventListener('lumo-new', newLibraryItem));
+onMounted(async () => {
+  removeEditSetListener = await listen<string>('lumo-edit-launch-set', ({ payload }) => {
+    const set = store.launchSets.find((item) => item.id === payload);
+    if (set) editSet(set);
+    else store.notify('该应用组已不存在，可能已被删除。');
+  });
+});
+onUnmounted(() => {
+  removeEditSetListener?.();
+});
 function edit(item: Resource) {
   editingId.value = item.id;
   form.name = item.name;
@@ -1688,6 +1818,7 @@ function iconFor(kind: ResourceKind) {
                   ><Ellipsis /></Button></DropdownMenuTrigger
               ><DropdownMenuContent align="end"
                 ><DropdownMenuGroup
+                  ><DropdownMenuItem @select="newSet"><Layers />新建应用组</DropdownMenuItem
                   ><DropdownMenuItem @select="organizerOpen = true"
                     ><Folder />整理分组 / 失效检查 / 工作组合</DropdownMenuItem
                   ><DropdownMenuItem
@@ -1762,6 +1893,95 @@ function iconFor(kind: ResourceKind) {
                   class="w-32 shrink-0 truncate text-right text-sm text-muted-foreground"
                   >Microsoft</span
                 ></Button
+              >
+            </div>
+            <h2
+              v-if="!batchMode && shownSets.length && activeFilter === 'all'"
+              class="text-xs font-medium text-muted-foreground"
+            >
+              应用组 · {{ shownSets.length }}
+            </h2>
+            <div v-if="!batchMode && shownSets.length" :class="launcherLayout" aria-label="应用组">
+              <ContextMenu v-for="(set, index) in shownSets" :key="set.id"
+                ><ContextMenuTrigger as-child
+                  ><Button
+                    variant="ghost"
+                    :class="launcherTile"
+                    :title="set.name"
+                    :aria-label="set.name"
+                    :aria-busy="launchingSets.has(set.id)"
+                    :disabled="launchingSets.has(set.id)"
+                    @click="launchSet(set)"
+                    ><span
+                      v-if="displayMode === 'list'"
+                      class="w-7 shrink-0 text-center text-sm tabular-nums text-muted-foreground"
+                      >{{ shownCommon.length + index + 1 }}</span
+                    ><span class="relative" :class="launcherIcon"
+                      ><img
+                        v-if="set.icon_data"
+                        :src="set.icon_data"
+                        alt=""
+                        class="size-full object-contain" /><Layers
+                        v-else
+                        class="size-full text-primary" /></span
+                    ><span
+                      v-if="displayMode === 'list' || showGridNames"
+                      class="min-w-0"
+                      :class="displayMode === 'grid' ? 'w-full text-center' : 'flex-1 text-left'"
+                      ><span
+                        v-if="displayMode === 'list' || showGridNames"
+                        class="block truncate text-sm"
+                        ><template v-if="launchingSets.has(set.id)">正在启动…</template
+                        ><SearchHighlight v-else :text="set.name" :query="query" /></span
+                      ><span
+                        class="flex items-center justify-center gap-1 text-xs text-muted-foreground"
+                        :class="displayMode === 'list' ? 'justify-start' : ''"
+                        ><Star
+                          v-if="set.is_favorite"
+                          class="size-3 shrink-0 fill-primary text-primary"
+                        /><span>{{ set.items.length }} 项</span
+                        ><span v-if="set.autostart">· 开机启动</span></span
+                      ><span
+                        class="flex items-center justify-center gap-0.5"
+                        :class="displayMode === 'list' ? 'justify-start' : ''"
+                        ><template v-for="preview in setMemberPreview(set)" :key="preview.id"
+                          ><img
+                            v-if="preview.image"
+                            :src="preview.image"
+                            class="size-4 object-contain"
+                            :alt="preview.name"
+                            :title="preview.name" /><FolderX
+                            v-else
+                            class="size-4 text-destructive"
+                            :title="`${preview.name}（已失效）`" /></template
+                        ><span
+                          v-if="!setLaunchable(set)"
+                          class="text-xs text-destructive"
+                          title="没有已启用的有效成员，无法启动"
+                          >无可用成员</span
+                        ></span
+                      ></span
+                    ></Button
+                  ></ContextMenuTrigger
+                >
+                <ContextMenuContent class="w-52"
+                  ><ContextMenuGroup>
+                    <ContextMenuItem :disabled="!setLaunchable(set)" @select="launchSet(set)"
+                      >启动全部成员</ContextMenuItem
+                    ><ContextMenuItem
+                      @select="toggleSetFixed(set, !fixedSetIds.includes(set.id))"
+                      >{{
+                        fixedSetIds.includes(set.id) ? '从快捷面板固定项移除' : '固定到快捷面板'
+                      }}</ContextMenuItem
+                    ><ContextMenuItem @select="editSet(set)">编辑应用组</ContextMenuItem
+                    ><ContextMenuItem @select="copySet(set)">复制应用组</ContextMenuItem>
+                  </ContextMenuGroup>
+                  <ContextMenuSeparator /><ContextMenuGroup
+                    ><ContextMenuItem variant="destructive" @select="requestRemoveSet(set)"
+                      >删除应用组</ContextMenuItem
+                    ></ContextMenuGroup
+                  ></ContextMenuContent
+                ></ContextMenu
               >
             </div>
             <div
@@ -1878,7 +2098,11 @@ function iconFor(kind: ResourceKind) {
                       v-if="!batchMode"
                       :id="`resource-${item.id}`"
                       variant="ghost"
-                      :class="[launcherTile, focusedId === item.id ? 'ring-2 ring-primary' : '']"
+                      :class="[
+                        launcherTile,
+                        'group-hover:bg-accent',
+                        focusedId === item.id ? 'ring-2 ring-primary' : '',
+                      ]"
                       :title="item.name"
                       :aria-label="item.name"
                       :aria-busy="openingIds.has(item.id)"
@@ -1908,7 +2132,8 @@ function iconFor(kind: ResourceKind) {
                         ><span
                           v-if="displayMode === 'list' || showGridNames"
                           class="block truncate text-sm"
-                          >{{ openingIds.has(item.id) ? '正在打开…' : item.name }}</span
+                          ><template v-if="openingIds.has(item.id)">正在打开…</template
+                          ><SearchHighlight v-else :text="item.name" :query="query" /></span
                         ><span
                           v-if="resourceHealth[item.id] === false"
                           class="text-destructive"
@@ -2073,7 +2298,21 @@ function iconFor(kind: ResourceKind) {
               >
             </div>
             <Card
-              v-else-if="!shownCommon.length"
+              v-if="activeFilter === 'sets' && !shownSets.length"
+              class="flex min-h-64 flex-1 flex-col items-center justify-center p-8 text-center"
+              ><Layers class="mb-4 text-primary" />
+              <h2 class="font-semibold">
+                {{ store.launchSets.length ? '没有匹配的应用组' : '还没有应用组' }}
+              </h2>
+              <p class="mt-2 max-w-sm text-sm text-muted-foreground">
+                应用组把多个启动项组合起来，点击一次即可按顺序打开全部成员，也可以固定到快捷面板或设置开机自启动。
+              </p>
+              <Button class="mt-5" variant="outline" @click="newSet"
+                ><Plus data-icon="inline-start" />新建应用组</Button
+              >
+            </Card>
+            <Card
+              v-else-if="!shownSets.length && !shownResources.length && !shownCommon.length"
               class="flex min-h-64 flex-1 flex-col items-center justify-center p-8 text-center"
               ><AppWindow class="mb-4 text-primary" />
               <h2 class="font-semibold">
@@ -2167,6 +2406,15 @@ function iconFor(kind: ResourceKind) {
     destructive
     @confirm="batch('delete')"
   />
+  <ConfirmDialog
+    v-model:open="setDeleteOpen"
+    :title="`删除应用组「${setDeleteTarget?.name ?? ''}」？`"
+    description="只删除该组的配置（成员列表、备注、固定与自启动开关），组内启动项和原始程序文件不会被删除。"
+    confirm-text="删除"
+    destructive
+    @confirm="confirmRemoveSet"
+  />
+  <LaunchSetEditor v-model:open="setEditorOpen" :editing-id="setEditingId" />
 </template>
 
 <style scoped>

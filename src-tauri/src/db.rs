@@ -15,7 +15,7 @@ pub fn open(path: &Path) -> Result<Connection, String> {
     let schema_version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|e| e.to_string())?;
-    if schema_version > 4 {
+    if schema_version > 5 {
         return Err(format!(
             "数据库版本 {schema_version} 高于此应用支持的版本。请安装更新版本的 Lumo-Hub。"
         ));
@@ -73,6 +73,31 @@ pub fn open(path: &Path) -> Result<Connection, String> {
     if schema_version < 4 {
         connection.execute_batch("BEGIN IMMEDIATE; CREATE TABLE reminder_deliveries (key TEXT PRIMARY KEY, delivered_at TEXT NOT NULL); PRAGMA user_version=4; COMMIT;").map_err(|e|format!("升级提醒记录失败：{e}"))?;
     }
+    if schema_version < 5 {
+        connection.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE launch_sets (
+               id TEXT PRIMARY KEY, name TEXT NOT NULL, icon_path TEXT,
+               description TEXT NOT NULL DEFAULT '',
+               is_favorite INTEGER NOT NULL DEFAULT 0,
+               autostart INTEGER NOT NULL DEFAULT 0,
+               created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+             );
+             CREATE TABLE launch_set_items (
+               id TEXT PRIMARY KEY,
+               set_id TEXT NOT NULL REFERENCES launch_sets(id) ON DELETE CASCADE,
+               resource_id TEXT REFERENCES resources(id) ON DELETE SET NULL,
+               name_snapshot TEXT NOT NULL,
+               sort_order INTEGER NOT NULL DEFAULT 0,
+               enabled INTEGER NOT NULL DEFAULT 1
+             );
+             CREATE UNIQUE INDEX idx_launch_set_items_member
+               ON launch_set_items(set_id, resource_id) WHERE resource_id IS NOT NULL;
+             CREATE INDEX idx_launch_set_items_set ON launch_set_items(set_id);
+             PRAGMA user_version=5;
+             COMMIT;"
+        ).map_err(|e| format!("升级应用组失败：{e}"))?;
+    }
     Ok(connection)
 }
 
@@ -122,7 +147,7 @@ mod tests {
         }
         {
             let db = open(&file.0).unwrap();
-            assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+            assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
             let saved: (String, i64, String, Option<String>) = db.query_row(
                 "SELECT name,is_favorite,icon_path,last_opened_at FROM resources WHERE id='app-1'", [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
@@ -133,7 +158,56 @@ mod tests {
         }
         let db = open(&file.0).unwrap();
         assert_eq!(db.query_row("SELECT last_opened_at FROM resources", [], |r| r.get::<_, String>(0)).unwrap(), "2026-10-01T07:30:00Z");
-        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+    }
+
+    #[test]
+    fn upgrade_from_v4_creates_launch_sets_and_preserves_rules() {
+        let file = TestDatabase::new();
+        {
+            let old = Connection::open(&file.0).unwrap();
+            old.execute_batch(
+                "CREATE TABLE resources (
+                   id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL,
+                   target TEXT NOT NULL, group_id TEXT, is_favorite INTEGER NOT NULL DEFAULT 0,
+                   icon_path TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                   last_opened_at TEXT, aliases TEXT NOT NULL DEFAULT '', usage_count INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE reminder_deliveries (key TEXT PRIMARY KEY, delivered_at TEXT NOT NULL);
+                 INSERT INTO resources VALUES ('app-1','编辑器','app','C:/Editor.exe',NULL,0,NULL,'2026-10-01','2026-10-01',NULL,'',0);
+                 PRAGMA user_version=4;"
+            ).unwrap();
+        }
+        let db = open(&file.0).unwrap();
+        assert_eq!(db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 5);
+        assert_eq!(db.query_row("SELECT name FROM resources WHERE id='app-1'", [], |r| r.get::<_, String>(0)).unwrap(), "编辑器");
+        // 应用组与成员表在升级后可用，并遵循级联与快照规则。
+        db.execute("INSERT INTO launch_sets(id,name,description,created_at,updated_at) VALUES('set-1','开始工作','','t','t')", []).unwrap();
+        db.execute("INSERT INTO launch_set_items(id,set_id,resource_id,name_snapshot,sort_order,enabled) VALUES('item-1','set-1','app-1','编辑器',0,1)", []).unwrap();
+        // 同一组不能重复添加同一资源（部分唯一索引仅约束非空资源 ID）。
+        assert!(db.execute("INSERT INTO launch_set_items(id,set_id,resource_id,name_snapshot,sort_order,enabled) VALUES('item-2','set-1','app-1','编辑器',1,1)", []).is_err());
+        db.execute("INSERT INTO launch_set_items(id,set_id,resource_id,name_snapshot,sort_order,enabled) VALUES('item-3','set-1',NULL,'已移除',2,1)", []).unwrap();
+        // 删除资源后成员保留名称快照并置空引用。
+        db.execute("DELETE FROM resources WHERE id='app-1'", []).unwrap();
+        let snapshot: (Option<String>, String) = db.query_row(
+            "SELECT resource_id,name_snapshot FROM launch_set_items WHERE id='item-1'", [], |r| Ok((r.get(0)?, r.get(1)?))
+        ).unwrap();
+        assert_eq!(snapshot, (None, "编辑器".into()));
+        // 删除组级联删除成员。
+        db.execute("DELETE FROM launch_sets WHERE id='set-1'", []).unwrap();
+        let remaining: i64 = db.query_row("SELECT COUNT(*) FROM launch_set_items", [], |r| r.get(0)).unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn future_schema_version_is_rejected() {
+        let file = TestDatabase::new();
+        {
+            let old = Connection::open(&file.0).unwrap();
+            old.execute_batch("PRAGMA user_version=6;").unwrap();
+        }
+        let error = open(&file.0).unwrap_err();
+        assert!(error.contains("高于此应用支持的版本"), "{error}");
     }
 
     #[test]

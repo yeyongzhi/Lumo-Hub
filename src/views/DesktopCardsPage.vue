@@ -318,11 +318,23 @@ async function addShortcuts(card: DesktopCard) {
   }
 }
 
+const cardKindRank = (kind: string) =>
+  kind === 'app' ? 0 : kind === 'web' ? 1 : kind === 'file' ? 2 : 3;
 async function sortItemsByName(card: DesktopCard) {
+  await sortItemsBy(card, 'name');
+}
+// 排序只改变卡片内顺序；添加时间使用条目创建时间（加入卡片时生成，可靠）。
+async function sortItemsBy(card: DesktopCard, field: 'name' | 'kind' | 'created') {
+  const compare = (a: DesktopCardItem, b: DesktopCardItem) => {
+    if (field === 'kind')
+      return cardKindRank(a.kind) - cardKindRank(b.kind) || a.name.localeCompare(b.name, 'zh-CN');
+    if (field === 'created') return a.created_at.localeCompare(b.created_at);
+    return a.name.localeCompare(b.name, 'zh-CN');
+  };
   try {
     await api.reorderDesktopCardItems(
       card.id,
-      [...card.items].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')).map((item) => item.id),
+      [...card.items].sort(compare).map((item) => item.id),
     );
     await store.reloadCards();
   } catch (error) {
@@ -656,6 +668,12 @@ async function openCardFolder() {
                         batchCardId === card.id ? '退出批量管理' : '批量管理条目'
                       }}</DropdownMenuItem>
                       <DropdownMenuItem @click="sortItemsByName(card)">按名称排序</DropdownMenuItem>
+                      <DropdownMenuItem @click="sortItemsBy(card, 'kind')"
+                        >按类型排序</DropdownMenuItem
+                      >
+                      <DropdownMenuItem @click="sortItemsBy(card, 'created')"
+                        >按添加时间排序</DropdownMenuItem
+                      >
                     </DropdownMenuContent>
                   </DropdownMenu>
                 </div>
@@ -696,7 +714,13 @@ async function openCardFolder() {
                             item.name
                           }}</span>
                           <span v-if="item.missing" class="text-xs text-destructive"
-                            >文件不存在</span
+                            >已失效 · 文件不存在</span
+                          >
+                          <span
+                            v-else-if="item.unresolved"
+                            class="text-xs text-amber-600 dark:text-amber-400"
+                            title="快捷方式存在，但无法解析出目标文件"
+                            >无法确认</span
                           >
                           <span
                             v-if="item.recovery_state === 'conflict'"
@@ -710,12 +734,18 @@ async function openCardFolder() {
                           >
                         </Button>
                         <div
-                          v-if="item.missing && !item.managed"
+                          v-if="(item.missing || item.unresolved) && item.can_relocate"
                           class="flex flex-wrap justify-center gap-1 text-xs text-primary"
                         >
-                          <button @click="relocateItem(card, item, false)">选择文件</button>
-                          <button @click="relocateItem(card, item, true)">选择文件夹</button>
+                          <button @click="relocateItem(card, item, false)">重新选择文件</button>
+                          <button @click="relocateItem(card, item, true)">重新选择文件夹</button>
                         </div>
+                        <p
+                          v-else-if="(item.missing || item.unresolved) && !item.can_relocate"
+                          class="text-center text-xs text-muted-foreground"
+                        >
+                          卡片管理的条目请移除后重新添加
+                        </p>
                       </div>
                     </ContextMenuTrigger>
                     <ContextMenuContent>
@@ -1092,7 +1122,7 @@ async function openCardFolder() {
     <ConfirmDialog
       v-model:open="deleteOpen"
       title="删除桌面卡片"
-      :description="`将删除桌面卡片「${deleteTarget?.title ?? ''}」；卡片快捷方式会被删除，目标文件不受影响；旧版移入的文件会移回原桌面位置，如有同名文件请先重命名。`"
+      :description="`将删除桌面卡片「${deleteTarget?.title ?? ''}」；有效的卡片快捷方式会移回桌面，失效的快捷方式会被清理，目标文件不受影响。旧版移入的文件会移回桌面，如有同名文件请先重命名。`"
       confirm-text="删除"
       destructive
       @confirm="removeCard"

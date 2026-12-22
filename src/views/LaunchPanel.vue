@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { builtinTools, openTool } from '@/lib/tools';
-import { launcherOrder, fixedResourceIds } from '@/lib/launcher-preferences';
+import { launcherOrder, fixedLaunchSetIds, fixedResourceIds } from '@/lib/launcher-preferences';
 import SearchHighlight from '@/components/SearchHighlight.vue';
+import PanelTileActions from '@/components/PanelTileActions.vue';
+import type { PanelActionId } from '@/lib/panel-actions';
 import { resourceImage } from '@/lib/library-preferences';
 import {
   Select,
@@ -13,13 +15,15 @@ import {
 } from '@/components/ui/select';
 import { InputGroup, InputGroupAddon, InputGroupInput } from '@/components/ui/input-group';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch, type Component } from 'vue';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   Globe,
   AppWindow,
   CalendarDays,
   FileText,
+  Layers,
+  X,
   NotebookPen,
   StickyNote,
   Monitor,
@@ -61,6 +65,12 @@ type PanelItem =
   | { id: string; title: string; subtitle: string; kind: 'action' }
   | SystemLauncher
   | RecentPanelItem;
+type PanelTileItem = {
+  id: string;
+  title: string;
+  kind: string;
+  resourceId?: string;
+};
 const searchScope = ref('resource');
 const searchScopes = [
   { id: 'resource', label: '应用库', icon: AppWindow },
@@ -190,6 +200,7 @@ const resources = computed(() => store.resources),
 const commonIcons = ref<Record<string, string>>({});
 let unlisten: UnlistenFn | undefined,
   changedListener: UnlistenFn | undefined,
+  setsListener: UnlistenFn | undefined,
   settingsListener: UnlistenFn | undefined,
   themeListener: (() => void) | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined,
@@ -227,6 +238,15 @@ const pinnedResources = computed(() =>
     .map((id) => resources.value.find((item) => item.id === id))
     .filter((item): item is NonNullable<typeof item> => !!item),
 );
+// 应用组固定项独立于资源固定项存储，避免与资源 ID 混淆。
+const launchSets = computed(() => store.launchSets);
+const pinnedSets = computed(() =>
+  fixedLaunchSetIds(settings.value?.client)
+    .map((id) => launchSets.value.find((set) => set.id === id))
+    .filter((set): set is NonNullable<typeof set> => !!set),
+);
+const launchableCount = (set: { items: { enabled: boolean; resource_id: string | null }[] }) =>
+  set.items.filter((item) => item.enabled && item.resource_id).length;
 const panelOrder = computed(() => launcherOrder(settings.value?.client));
 function sectionOrder(id: string) {
   return panelOrder.value.indexOf(id) * 10;
@@ -266,6 +286,15 @@ const savedContent = computed<SearchResult[]>(() =>
 );
 const items = computed<PanelItem[]>(() => {
   if (!query.value.trim()) {
+    const setItems: SearchResult[] =
+      searchScope.value === 'resource' || searchScope.value === 'all'
+        ? pinnedSets.value.map((set) => ({
+            id: set.id,
+            title: set.name,
+            subtitle: `应用组 · ${launchableCount(set)} 项`,
+            kind: 'launch_set' as const,
+          }))
+        : [];
     const resourceItems = sortedResources.value.map((item) => ({
       id: item.id,
       title: item.name,
@@ -310,6 +339,7 @@ const items = computed<PanelItem[]>(() => {
       return [
         ...recentItems,
         ...pinnedItems,
+        ...setItems,
         ...groupItems,
         ...commonItems,
         ...builtinTools.map((t) => ({
@@ -324,6 +354,7 @@ const items = computed<PanelItem[]>(() => {
       ? [
           ...recentItems,
           ...pinnedItems,
+          ...setItems,
           ...groupItems,
           ...commonItems,
           ...builtinTools.map((t) => ({
@@ -338,7 +369,10 @@ const items = computed<PanelItem[]>(() => {
       : savedContent.value.filter((item) => item.kind === searchScope.value);
   }
   const found = results.value.filter(
-    (item) => searchScope.value === 'all' || item.kind === searchScope.value,
+    (item) =>
+      searchScope.value === 'all' ||
+      item.kind === searchScope.value ||
+      (searchScope.value === 'resource' && item.kind === 'launch_set'),
   );
   const term = query.value.trim().toLocaleLowerCase();
   const commonMatches =
@@ -368,7 +402,13 @@ const contentItems = computed(() =>
       item.kind !== 'common' &&
       item.kind !== 'recent' &&
       item.kind !== 'pinned' &&
-      item.kind !== 'group',
+      item.kind !== 'group' &&
+      item.kind !== 'launch_set',
+  ),
+);
+const setResultItems = computed(() =>
+  items.value.filter(
+    (item): item is SearchResult & { kind: 'launch_set' } => item.kind === 'launch_set',
   ),
 );
 const commonItems = computed(() =>
@@ -380,17 +420,19 @@ const navigableItems = computed(() =>
     const rank = (item: PanelItem) =>
       item.kind === 'group'
         ? sectionOrder('resource') - 1
-        : sectionOrder(
-            item.kind === 'resource'
-              ? 'resource'
-              : item.kind === 'recent'
-                ? 'recent'
-                : item.kind === 'pinned'
-                  ? 'pinned'
-                  : item.kind === 'common'
-                    ? 'common'
-                    : 'resource',
-          );
+        : item.kind === 'launch_set'
+          ? sectionOrder('sets')
+          : sectionOrder(
+              item.kind === 'resource'
+                ? 'resource'
+                : item.kind === 'recent'
+                  ? 'recent'
+                  : item.kind === 'pinned'
+                    ? 'pinned'
+                    : item.kind === 'common'
+                      ? 'common'
+                      : 'resource',
+            );
     return rank(a) - rank(b) || Number(b.id.startsWith('tool:')) - Number(a.id.startsWith('tool:'));
   }),
 );
@@ -490,6 +532,16 @@ async function activate(item: PanelItem) {
     } else if (item.kind === 'common') {
       await api.launchCommon(item.launcherId);
       await api.hideLauncher();
+    } else if (item.kind === 'launch_set') {
+      const result = await api.launchLaunchSet(item.id);
+      if (result.failed.length) {
+        const detail = result.failed
+          .map((failure) => `${failure.name}（${failure.error}）`)
+          .join('；');
+        error.value = `应用组「${item.title}」已启动 ${result.launched.length}/${result.total} 项；未能启动：${detail}`;
+        return;
+      }
+      await api.hideLauncher();
     } else if (
       item.kind === 'resource' ||
       item.kind === 'recent' ||
@@ -513,12 +565,89 @@ async function activate(item: PanelItem) {
     busy.value = false;
   }
 }
+/** 面板“更多操作”菜单：按结果类型执行动作；打开沿用 activate 默认行为。 */
+async function runTileAction(action: PanelActionId, item: PanelTileItem) {
+  if (action === 'open') {
+    await activate(item as PanelItem);
+    return;
+  }
+  // 操作进行中阻止重复触发；失败保留在面板显示。
+  if (busy.value) return;
+  busy.value = true;
+  const resourceId =
+    item.kind === 'resource' ? item.id : 'resourceId' in item ? item.resourceId : undefined;
+  const resource = resourceId
+    ? store.resources.find((candidate) => candidate.id === resourceId)
+    : undefined;
+  try {
+    switch (action) {
+      case 'reveal':
+        if (!resource) return;
+        await api.revealResource(resource.id);
+        await api.hideLauncher();
+        break;
+      case 'copy':
+        if (!resource) return;
+        await navigator.clipboard.writeText(resource.target);
+        error.value = '已复制';
+        break;
+      case 'copy-title':
+        await navigator.clipboard.writeText(item.title);
+        error.value = '已复制';
+        break;
+      case 'favorite':
+      case 'unfavorite':
+        if (!resource) return;
+        await api.toggleFavorite(resource.id);
+        await store.reloadResources();
+        break;
+      case 'elevate':
+        if (!resource) return;
+        await api.launchResourceElevated(resource.id);
+        await api.hideLauncher();
+        break;
+      case 'view':
+        await main(
+          item.kind === 'note' ? 'notes' : item.kind === 'sticky' ? 'stickies' : 'countdowns',
+          item.id,
+        );
+        break;
+      case 'pin-set':
+      case 'unpin-set': {
+        const current = fixedLaunchSetIds(settings.value?.client);
+        await store.saveClient(
+          'lumo-launcher-fixed-sets',
+          action === 'pin-set'
+            ? [...new Set([...current, item.id])]
+            : current.filter((id) => id !== item.id),
+        );
+        break;
+      }
+      case 'edit-set':
+        await api.openMainPage('library');
+        // 应用库页面监听该事件并直接打开对应组的编辑窗口。
+        await emit('lumo-edit-launch-set', item.id);
+        break;
+      default:
+        break;
+    }
+  } catch (e) {
+    error.value = String(e);
+  } finally {
+    busy.value = false;
+  }
+}
 async function main(page = 'home', id: string | null = null) {
   try {
     await api.openMainPage(page, id);
   } catch (e) {
     error.value = String(e);
   }
+}
+function clearQuery() {
+  query.value = '';
+  // 清除后把焦点交还输入框，便于继续输入或按 Esc 关闭面板。
+  document.querySelector<HTMLInputElement>('#quick-search')?.focus();
 }
 function selectFocused(event: FocusEvent) {
   const target = (event.target as HTMLElement).closest<HTMLElement>(
@@ -649,6 +778,13 @@ onMounted(async () => {
       /* Best-effort platform operation; no state change on failure. */
     }
   });
+  setsListener = await listen('lumo-launch-sets-changed', async () => {
+    try {
+      await store.reloadLaunchSets();
+    } catch {
+      /* Best-effort platform operation; no state change on failure. */
+    }
+  });
   window.addEventListener('keydown', keydown);
   settingsListener = await listen('lumo-settings-changed', async () => {
     try {
@@ -664,6 +800,7 @@ onUnmounted(() => {
   window.removeEventListener('keydown', keydown);
   unlisten?.();
   changedListener?.();
+  setsListener?.();
   settingsListener?.();
   themeListener?.();
   if (timer) clearTimeout(timer);
@@ -715,6 +852,16 @@ onUnmounted(() => {
           :aria-expanded="true"
           :aria-activedescendant="selectedId ? `quick-result-${selectedId}` : undefined"
         />
+        <InputGroupAddon v-if="query.trim()" align="inline-end">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="清除搜索内容"
+            title="清除"
+            @click="clearQuery"
+            ><X
+          /></Button>
+        </InputGroupAddon>
       </InputGroup>
     </div>
     <div
@@ -742,37 +889,43 @@ onUnmounted(() => {
             role="listbox"
             aria-label="最近使用"
           >
-            <Button
-              v-for="item in recentResources"
-              :id="`quick-result-recent:${item.id}`"
-              :key="item.id"
-              variant="ghost"
-              class="h-28 w-full min-w-0 flex-col items-center justify-center gap-2 rounded-2xl border border-transparent bg-transparent px-2 py-2 text-foreground shadow-none transition-colors hover:border-transparent hover:bg-muted/70 focus-visible:border-transparent"
-              :class="selectedId === `recent:${item.id}` ? 'launch-selected' : ''"
-              :disabled="busy"
-              :title="item.name"
-              role="option"
-              :aria-selected="selectedId === `recent:${item.id}`"
-              @click="
-                activate({
-                  id: `recent:${item.id}`,
-                  resourceId: item.id,
-                  title: item.name,
-                  subtitle: item.target,
-                  kind: 'recent',
-                })
-              "
-              ><span class="relative flex size-10 shrink-0 items-center justify-center"
-                ><img
-                  v-if="resourceImage(settings?.client, item)"
-                  :src="resourceImage(settings?.client, item)!"
-                  alt=""
-                  class="size-10 shrink-0 object-contain" /><component
-                  :is="resourceIcon(item.id)"
-                  v-else
-                  class="size-10 text-primary" /></span
-              ><span class="w-full truncate text-center text-sm">{{ item.name }}</span></Button
-            >
+            <template v-for="item in recentResources" :key="item.id">
+              <div class="relative min-w-0 group/tile">
+                <Button
+                  :id="`quick-result-recent:${item.id}`"
+                  variant="ghost"
+                  class="h-28 w-full min-w-0 flex-col items-center justify-center gap-2 rounded-2xl border border-transparent bg-transparent px-2 py-2 text-foreground shadow-none transition-colors hover:border-transparent hover:bg-muted/70 focus-visible:border-transparent"
+                  :class="selectedId === `recent:${item.id}` ? 'launch-selected' : ''"
+                  :disabled="busy"
+                  :title="item.name"
+                  role="option"
+                  :aria-selected="selectedId === `recent:${item.id}`"
+                  @click="
+                    activate({
+                      id: `recent:${item.id}`,
+                      resourceId: item.id,
+                      title: item.name,
+                      subtitle: item.target,
+                      kind: 'recent',
+                    })
+                  "
+                  ><span class="relative flex size-10 shrink-0 items-center justify-center"
+                    ><img
+                      v-if="resourceImage(settings?.client, item)"
+                      :src="resourceImage(settings?.client, item)!"
+                      alt=""
+                      class="size-10 shrink-0 object-contain" /><component
+                      :is="resourceIcon(item.id)"
+                      v-else
+                      class="size-10 text-primary" /></span
+                  ><span class="w-full truncate text-center text-sm">{{ item.name }}</span></Button
+                >
+                <PanelTileActions
+                  :item="{ id: item.id, title: item.name, kind: 'recent', resourceId: item.id }"
+                  @run="runTileAction"
+                />
+              </div>
+            </template>
           </div>
         </section>
         <section
@@ -795,37 +948,104 @@ onUnmounted(() => {
             role="listbox"
             aria-label="固定项"
           >
-            <Button
-              v-for="item in pinnedResources"
-              :id="`quick-result-pinned:${item.id}`"
-              :key="item.id"
-              variant="ghost"
-              class="h-28 w-full min-w-0 flex-col items-center justify-center gap-2 rounded-2xl border border-transparent bg-transparent px-2 py-2 text-foreground shadow-none transition-colors hover:border-transparent hover:bg-muted/70 focus-visible:border-transparent"
-              :class="selectedId === `pinned:${item.id}` ? 'launch-selected' : ''"
-              :disabled="busy"
-              :title="item.name"
-              role="option"
-              :aria-selected="selectedId === `pinned:${item.id}`"
-              @click="
-                activate({
-                  id: `pinned:${item.id}`,
-                  resourceId: item.id,
-                  title: item.name,
-                  subtitle: item.target,
-                  kind: 'pinned',
-                })
-              "
-              ><span class="relative flex size-10 shrink-0 items-center justify-center"
-                ><img
-                  v-if="resourceImage(settings?.client, item)"
-                  :src="resourceImage(settings?.client, item)!"
-                  alt=""
-                  class="size-10 shrink-0 object-contain" /><component
-                  :is="resourceIcon(item.id)"
-                  v-else
-                  class="size-10 text-primary" /></span
-              ><span class="w-full truncate text-center text-sm">{{ item.name }}</span></Button
-            >
+            <template v-for="item in pinnedResources" :key="item.id">
+              <div class="relative min-w-0 group/tile">
+                <Button
+                  :id="`quick-result-pinned:${item.id}`"
+                  variant="ghost"
+                  class="h-28 w-full min-w-0 flex-col items-center justify-center gap-2 rounded-2xl border border-transparent bg-transparent px-2 py-2 text-foreground shadow-none transition-colors hover:border-transparent hover:bg-muted/70 focus-visible:border-transparent"
+                  :class="selectedId === `pinned:${item.id}` ? 'launch-selected' : ''"
+                  :disabled="busy"
+                  :title="item.name"
+                  role="option"
+                  :aria-selected="selectedId === `pinned:${item.id}`"
+                  @click="
+                    activate({
+                      id: `pinned:${item.id}`,
+                      resourceId: item.id,
+                      title: item.name,
+                      subtitle: item.target,
+                      kind: 'pinned',
+                    })
+                  "
+                  ><span class="relative flex size-10 shrink-0 items-center justify-center"
+                    ><img
+                      v-if="resourceImage(settings?.client, item)"
+                      :src="resourceImage(settings?.client, item)!"
+                      alt=""
+                      class="size-10 shrink-0 object-contain" /><component
+                      :is="resourceIcon(item.id)"
+                      v-else
+                      class="size-10 text-primary" /></span
+                  ><span class="w-full truncate text-center text-sm">{{ item.name }}</span></Button
+                >
+                <PanelTileActions
+                  :item="{ id: item.id, title: item.name, kind: 'pinned', resourceId: item.id }"
+                  @run="runTileAction"
+                />
+              </div>
+            </template>
+          </div>
+        </section>
+        <section
+          :style="{ order: sectionOrder('sets') }"
+          v-if="
+            section === 'sets' &&
+            !loading &&
+            !query.trim() &&
+            pinnedSets.length &&
+            ['resource', 'all'].includes(searchScope)
+          "
+          class="flex flex-col gap-2"
+        >
+          <h2 class="text-xs font-medium text-muted-foreground">
+            应用组 · {{ pinnedSets.length }}
+          </h2>
+          <div
+            data-launch-grid="sets"
+            class="grid min-w-0 grid-cols-[repeat(auto-fill,minmax(7rem,1fr))] gap-1"
+            role="listbox"
+            aria-label="应用组"
+          >
+            <template v-for="set in pinnedSets" :key="set.id">
+              <div class="relative min-w-0 group/tile">
+                <Button
+                  :id="`quick-result-${set.id}`"
+                  variant="ghost"
+                  class="h-28 w-full min-w-0 flex-col items-center justify-center gap-2 rounded-2xl border border-transparent bg-transparent px-2 py-2 text-foreground shadow-none transition-colors hover:border-transparent hover:bg-muted/70 focus-visible:border-transparent"
+                  :class="selectedId === set.id ? 'launch-selected' : ''"
+                  :title="set.description || set.name"
+                  :disabled="busy"
+                  role="option"
+                  :aria-selected="selectedId === set.id"
+                  @click="
+                    activate({
+                      id: set.id,
+                      title: set.name,
+                      subtitle: `应用组 · ${launchableCount(set)} 项`,
+                      kind: 'launch_set',
+                    })
+                  "
+                  ><span
+                    class="relative flex size-10 shrink-0 items-center justify-center text-primary"
+                    ><img
+                      v-if="set.icon_data"
+                      :src="set.icon_data"
+                      alt=""
+                      class="size-10 shrink-0 object-contain" /><Layers
+                      v-else
+                      class="size-10" /></span
+                  ><span class="w-full truncate text-center text-sm">{{ set.name }}</span
+                  ><span class="w-full truncate text-center text-xs text-muted-foreground"
+                    >{{ set.items.length }} 项 · 应用组</span
+                  ></Button
+                >
+                <PanelTileActions
+                  :item="{ id: set.id, title: set.name, kind: 'launch_set' }"
+                  @run="runTileAction"
+                />
+              </div>
+            </template>
           </div>
         </section>
         <section
@@ -851,37 +1071,43 @@ onUnmounted(() => {
             <p v-if="!groupResources.length" class="col-span-full text-sm text-muted-foreground">
               此分组暂无启动项
             </p>
-            <Button
-              v-for="item in groupResources"
-              :id="`quick-result-group:${item.id}`"
-              :key="item.id"
-              variant="ghost"
-              class="h-28 w-full min-w-0 flex-col items-center justify-center gap-2 rounded-2xl border border-transparent bg-transparent px-2 py-2 text-foreground shadow-none transition-colors hover:border-transparent hover:bg-muted/70 focus-visible:border-transparent"
-              :class="selectedId === `group:${item.id}` ? 'launch-selected' : ''"
-              :disabled="busy"
-              :title="item.name"
-              role="option"
-              :aria-selected="selectedId === `group:${item.id}`"
-              @click="
-                activate({
-                  id: `group:${item.id}`,
-                  resourceId: item.id,
-                  title: item.name,
-                  subtitle: item.target,
-                  kind: 'group',
-                })
-              "
-              ><span class="relative flex size-10 shrink-0 items-center justify-center"
-                ><img
-                  v-if="resourceImage(settings?.client, item)"
-                  :src="resourceImage(settings?.client, item)!"
-                  alt=""
-                  class="size-10 shrink-0 object-contain" /><component
-                  :is="resourceIcon(item.id)"
-                  v-else
-                  class="size-10 text-primary" /></span
-              ><span class="w-full truncate text-center text-sm">{{ item.name }}</span></Button
-            >
+            <template v-for="item in groupResources" :key="item.id">
+              <div class="relative min-w-0 group/tile">
+                <Button
+                  :id="`quick-result-group:${item.id}`"
+                  variant="ghost"
+                  class="h-28 w-full min-w-0 flex-col items-center justify-center gap-2 rounded-2xl border border-transparent bg-transparent px-2 py-2 text-foreground shadow-none transition-colors hover:border-transparent hover:bg-muted/70 focus-visible:border-transparent"
+                  :class="selectedId === `group:${item.id}` ? 'launch-selected' : ''"
+                  :disabled="busy"
+                  :title="item.name"
+                  role="option"
+                  :aria-selected="selectedId === `group:${item.id}`"
+                  @click="
+                    activate({
+                      id: `group:${item.id}`,
+                      resourceId: item.id,
+                      title: item.name,
+                      subtitle: item.target,
+                      kind: 'group',
+                    })
+                  "
+                  ><span class="relative flex size-10 shrink-0 items-center justify-center"
+                    ><img
+                      v-if="resourceImage(settings?.client, item)"
+                      :src="resourceImage(settings?.client, item)!"
+                      alt=""
+                      class="size-10 shrink-0 object-contain" /><component
+                      :is="resourceIcon(item.id)"
+                      v-else
+                      class="size-10 text-primary" /></span
+                  ><span class="w-full truncate text-center text-sm">{{ item.name }}</span></Button
+                >
+                <PanelTileActions
+                  :item="{ id: item.id, title: item.name, kind: 'group', resourceId: item.id }"
+                  @run="runTileAction"
+                />
+              </div>
+            </template>
           </div>
         </section>
         <section
@@ -955,6 +1181,61 @@ onUnmounted(() => {
           </div>
         </section>
         <section
+          :style="{ order: sectionOrder('sets') }"
+          v-if="
+            section === 'sets' &&
+            !loading &&
+            query.trim() &&
+            ['resource', 'all'].includes(searchScope) &&
+            setResultItems.length
+          "
+          class="flex flex-col gap-2"
+        >
+          <h2 class="text-xs font-medium text-muted-foreground">
+            匹配的应用组 · {{ setResultItems.length }}
+          </h2>
+          <div
+            data-launch-grid="sets"
+            class="grid min-w-0 grid-cols-[repeat(auto-fill,minmax(7rem,1fr))] gap-1"
+            role="listbox"
+            aria-label="匹配的应用组"
+          >
+            <template v-for="item in setResultItems" :key="item.id">
+              <div class="relative min-w-0 group/tile">
+                <Button
+                  :id="`quick-result-${item.id}`"
+                  variant="ghost"
+                  class="h-28 w-full min-w-0 flex-col items-center justify-center gap-2 rounded-2xl border border-transparent bg-transparent px-2 py-2 text-foreground shadow-none transition-colors hover:border-transparent hover:bg-muted/70 focus-visible:border-transparent"
+                  :class="selectedId === item.id ? 'launch-selected' : ''"
+                  :title="item.subtitle"
+                  :disabled="busy"
+                  role="option"
+                  :aria-selected="selectedId === item.id"
+                  @click="activate(item)"
+                  ><span
+                    class="relative flex size-10 shrink-0 items-center justify-center text-primary"
+                    ><img
+                      v-if="launchSets.find((set) => set.id === item.id)?.icon_data"
+                      :src="launchSets.find((set) => set.id === item.id)!.icon_data!"
+                      alt=""
+                      class="size-10 shrink-0 object-contain" /><Layers
+                      v-else
+                      class="size-10" /></span
+                  ><span class="w-full truncate text-center text-sm"
+                    ><SearchHighlight :text="item.title" :query="query" /></span
+                  ><span class="w-full truncate text-center text-xs text-muted-foreground">{{
+                    item.subtitle
+                  }}</span></Button
+                >
+                <PanelTileActions
+                  :item="{ id: item.id, title: item.title, kind: 'launch_set' }"
+                  @run="runTileAction"
+                />
+              </div>
+            </template>
+          </div>
+        </section>
+        <section
           :style="{ order: sectionOrder('resource') }"
           v-if="
             section === 'resource' &&
@@ -974,30 +1255,38 @@ onUnmounted(() => {
             role="listbox"
             aria-label="应用库"
           >
-            <Button
-              v-for="item in appItems"
-              :id="`quick-result-${item.id}`"
-              :key="item.id"
-              variant="ghost"
-              class="h-28 w-full min-w-0 flex-col items-center justify-center gap-2 rounded-2xl border border-transparent bg-transparent px-2 py-2 text-foreground shadow-none transition-colors hover:border-transparent hover:bg-muted/70 focus-visible:border-transparent"
-              :class="selectedId === item.id ? 'launch-selected' : ''"
-              :title="item.title"
-              :disabled="busy"
-              role="option"
-              :aria-selected="selectedId === item.id"
-              @click="activate(item)"
-              ><span class="relative flex size-10 shrink-0 items-center justify-center"
-                ><img
-                  v-if="resource(item.id) && resourceImage(settings?.client, resource(item.id)!)"
-                  :src="resourceImage(settings?.client, resource(item.id)!)!"
-                  alt=""
-                  class="size-10 shrink-0 object-contain" /><component
-                  :is="resourceIcon(item.id)"
-                  v-else
-                  class="size-10 text-primary" /></span
-              ><span class="w-full truncate text-center text-sm"
-                ><SearchHighlight :text="item.title" :query="query" /></span
-            ></Button>
+            <template v-for="item in appItems" :key="item.id">
+              <div class="relative min-w-0 group/tile">
+                <Button
+                  :id="`quick-result-${item.id}`"
+                  variant="ghost"
+                  class="h-28 w-full min-w-0 flex-col items-center justify-center gap-2 rounded-2xl border border-transparent bg-transparent px-2 py-2 text-foreground shadow-none transition-colors hover:border-transparent hover:bg-muted/70 focus-visible:border-transparent"
+                  :class="selectedId === item.id ? 'launch-selected' : ''"
+                  :title="item.title"
+                  :disabled="busy"
+                  role="option"
+                  :aria-selected="selectedId === item.id"
+                  @click="activate(item)"
+                  ><span class="relative flex size-10 shrink-0 items-center justify-center"
+                    ><img
+                      v-if="
+                        resource(item.id) && resourceImage(settings?.client, resource(item.id)!)
+                      "
+                      :src="resourceImage(settings?.client, resource(item.id)!)!"
+                      alt=""
+                      class="size-10 shrink-0 object-contain" /><component
+                      :is="resourceIcon(item.id)"
+                      v-else
+                      class="size-10 text-primary" /></span
+                  ><span class="w-full truncate text-center text-sm"
+                    ><SearchHighlight :text="item.title" :query="query" /></span
+                ></Button>
+                <PanelTileActions
+                  :item="{ id: item.id, title: item.title, kind: 'resource' }"
+                  @run="runTileAction"
+                />
+              </div>
+            </template>
           </div>
         </section>
       </template>
@@ -1016,21 +1305,27 @@ onUnmounted(() => {
           role="listbox"
           aria-label="记录"
         >
-          <Button
-            v-for="item in contentItems"
-            :id="`quick-result-${item.id}`"
-            :key="item.id"
-            variant="ghost"
-            class="h-28 w-full min-w-0 flex-col items-center justify-center gap-2 rounded-2xl border border-transparent bg-transparent px-2 py-2 text-foreground shadow-none transition-colors hover:border-transparent hover:bg-muted/70 focus-visible:border-transparent"
-            :class="selectedId === item.id ? 'launch-selected' : ''"
-            :title="item.title"
-            role="option"
-            :aria-selected="selectedId === item.id"
-            @click="activate(item)"
-            ><component :is="icon(item.kind)" class="size-10 shrink-0 text-primary" /><span
-              class="w-full truncate text-center text-sm"
-              ><SearchHighlight :text="item.title" :query="query" /></span
-          ></Button>
+          <template v-for="item in contentItems" :key="item.id">
+            <div class="relative min-w-0 group/tile">
+              <Button
+                :id="`quick-result-${item.id}`"
+                variant="ghost"
+                class="h-28 w-full min-w-0 flex-col items-center justify-center gap-2 rounded-2xl border border-transparent bg-transparent px-2 py-2 text-foreground shadow-none transition-colors hover:border-transparent hover:bg-muted/70 focus-visible:border-transparent"
+                :class="selectedId === item.id ? 'launch-selected' : ''"
+                :title="item.title"
+                role="option"
+                :aria-selected="selectedId === item.id"
+                @click="activate(item)"
+                ><component :is="icon(item.kind)" class="size-10 shrink-0 text-primary" /><span
+                  class="w-full truncate text-center text-sm"
+                  ><SearchHighlight :text="item.title" :query="query" /></span
+              ></Button>
+              <PanelTileActions
+                :item="{ id: item.id, title: item.title, kind: item.kind }"
+                @run="runTileAction"
+              />
+            </div>
+          </template>
         </div>
       </section>
       <section
@@ -1065,11 +1360,10 @@ onUnmounted(() => {
       </section>
       <div
         v-if="!loading && query.trim() && !items.length"
-        class="grid min-w-0 grid-cols-[repeat(auto-fill,minmax(9rem,1fr))] gap-3"
+        class="flex flex-1 items-center justify-center text-sm text-muted-foreground"
+        role="status"
       >
-        <Button variant="outline" class="h-20" @click="main('library')"
-          >添加启动项 / 扫描本机</Button
-        >
+        暂无结果
       </div>
     </div>
     <footer

@@ -19,6 +19,26 @@ pub struct StoragePaths {
 }
 
 pub fn resolve_paths() -> Result<StoragePaths, String> {
+    // 调试构建可通过环境变量指向隔离数据目录，用于性能测量等场景；
+    // 不写入 bootstrap 索引，不影响正常安装的数据目录选择。
+    #[cfg(debug_assertions)]
+    if let Ok(dir) = std::env::var("LUMO_HUB_DATA_DIR") {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            let data_dir = std::path::PathBuf::from(dir);
+            fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建隔离数据目录：{e}"))?;
+            ensure_data_marker(&data_dir)?;
+            return Ok(StoragePaths {
+                bootstrap_path: dirs::config_local_dir()
+                    .ok_or("无法获取本地配置目录")?
+                    .join("Lumo-Hub")
+                    .join("bootstrap.json"),
+                default_data_dir: data_dir.clone(),
+                data_dir,
+                recovery_error: None,
+            });
+        }
+    }
     let roaming = dirs::data_dir()
         .ok_or("无法获取 Windows 用户 Roaming AppData 目录")?
         .join("Lumo-Hub");

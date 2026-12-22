@@ -12,6 +12,7 @@ import type {
   BootstrapInfo,
   Countdown,
   DesktopCard,
+  LaunchSet,
   Note,
   Resource,
   ResourceGroup,
@@ -76,6 +77,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   const countdowns = ref<Countdown[]>([]);
   const resources = ref<Resource[]>([]);
   const groups = ref<ResourceGroup[]>([]);
+  const launchSets = ref<LaunchSet[]>([]);
   const cards = ref<DesktopCard[]>([]);
   const searchTarget = ref<{
     kind: 'note' | 'sticky' | 'countdown' | 'resource';
@@ -170,13 +172,17 @@ export const useWorkspaceStore = defineStore('workspace', () => {
 
   async function reload(includeCards = true) {
     await settingChain;
-    const [n, noteIssues, s, c, r, g, cardList] = await Promise.all([
+    const [n, noteIssues, s, c, r, g, sets, cardList] = await Promise.all([
       api.listNotes(),
       api.noteFileIssues(),
       api.listStickies(),
       api.listCountdowns(),
       api.listResources(),
       api.listGroups(),
+      api.listLaunchSets().catch((error) => {
+        notify(`应用组加载失败：${String(error)}`);
+        return launchSets.value;
+      }),
       (includeCards ? api.listDesktopCards() : Promise.resolve(cards.value)).catch((error) => {
         notify(`桌面卡片加载失败：${String(error)}`);
         return cards.value;
@@ -198,6 +204,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     countdowns.value = c;
     resources.value = r;
     groups.value = g;
+    launchSets.value = sets;
     cards.value = cardList;
   }
 
@@ -223,6 +230,9 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     const [items, folders] = await Promise.all([api.listResources(), api.listGroups()]);
     resources.value = items;
     groups.value = folders;
+  }
+  async function reloadLaunchSets() {
+    launchSets.value = await api.listLaunchSets();
   }
   async function reloadCards() {
     try {
@@ -336,12 +346,14 @@ export const useWorkspaceStore = defineStore('workspace', () => {
     countdowns,
     resources,
     groups,
+    launchSets,
     cards,
     searchTarget,
     reloadNotes,
     reloadStickies,
     reloadCountdowns,
     reloadResources,
+    reloadLaunchSets,
     reloadCards,
     reloadSettings,
     initialize,

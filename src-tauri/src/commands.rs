@@ -138,6 +138,8 @@ pub fn recover_data_directory(
     *state.settings.lock().map_err(|_| "设置状态不可用")? = new_settings;
     *state.recovery_error.lock().map_err(|_| "恢复状态不可用")? = None;
     crate::launcher::sync(&app);
+    // 数据目录切换后重新协调开机自启动（新库中的组自启动状态可能不同）。
+    crate::desktop::schedule_autostart_coordinate(&app);
     Ok(storage::bootstrap_info(&state.paths, &target))
 }
 
@@ -239,8 +241,16 @@ pub fn set_setting(
         .data_operation
         .lock()
         .map_err(|_| "数据操作状态不可用")?;
+    // 提前读取应用组自启动需求，避免持有设置锁时再获取数据库锁（恢复备份持数据库锁等设置锁）。
+    let any_set_autostart = if key == "product" {
+        let db = state.db.lock().map_err(|_| "数据库不可用")?;
+        crate::launch_sets::any_set_autostart(&db)
+    } else {
+        false
+    };
     let mut settings = state.settings.lock().map_err(|_| "设置状态不可用")?;
     let previous = settings.clone();
+    let mut autostart_rollback: Option<bool> = None;
     match key.as_str() {
         "launcher" => {
             let options: crate::models::LauncherSettings = serde_json::from_value(value).map_err(|_| "快捷启动尺寸无效")?;
@@ -257,8 +267,13 @@ pub fn set_setting(
         "product" => {
             let options: ProductSettings=serde_json::from_value(value).map_err(|_|"偏好设置无效")?;
             if options.tag_catalog.len()>10000 || options.tag_catalog.iter().any(|tag|tag.len()>120) || options.reminder_hour>23 || options.reminders.len()>10000 || options.reminders.values().any(|days|days.len()>3||days.iter().any(|day|![0,1,7].contains(day))) || options.note_tags.values().any(|tags|tags.len()>20||tags.iter().any(|tag|tag.len()>120)) {return Err("提醒或标签设置无效".into())}
-            if options.autostart != settings.product.autostart {crate::desktop::autostart(options.autostart)?;}
-            if options.note_tags!=settings.product.note_tags || options.tag_catalog!=settings.product.tag_catalog {crate::note_files::save_tags(&data_root(&state)?,&AppSettings{product:options.clone(),..settings.clone()})?;}settings.product=options;
+            if options.note_tags!=settings.product.note_tags || options.tag_catalog!=settings.product.tag_catalog {crate::note_files::save_tags(&data_root(&state)?,&AppSettings{product:options.clone(),..settings.clone()})?;}
+            // 统一注册状态：Lumo 自身开关或任一应用组自启动都注册同一个 Run 项，两入口互不挤掉对方。
+            let old_desired = crate::desktop::desired_autostart(previous.product.autostart, any_set_autostart);
+            let new_desired = crate::desktop::desired_autostart(options.autostart, any_set_autostart);
+            if new_desired != old_desired {crate::desktop::apply_autostart_state(new_desired)?;}
+            autostart_rollback = Some(old_desired);
+            settings.product=options;
         }
         "theme_mode" => {
             let v = value.as_str().ok_or("主题模式无效")?;
@@ -339,7 +354,9 @@ pub fn set_setting(
         _ => return Err("不允许修改此设置项".into()),
     }
     if let Err(error) = storage::save_settings(&data_root(&state)?, &settings) {
-        if key=="product" {let _=crate::desktop::autostart(previous.product.autostart);}
+        if key=="product" {
+            if let Some(desired) = autostart_rollback { let _=crate::desktop::apply_autostart_state(desired); }
+        }
         *settings = previous;
         return Err(error);
     }
@@ -934,16 +951,22 @@ pub fn move_resource(
     .map(|_| ())
 }
 
-#[tauri::command]
-pub fn launch_resource(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<String, String> {
-    let _operation = state.data_operation.lock().map_err(|_| "数据操作状态不可用")?;
-    let db = state.db.lock().map_err(|_| "数据库不可用")?;
-    let (kind, target): (String, String) = sql(db.query_row(
-        "SELECT kind,target FROM resources WHERE id=?1",
-        [&id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    ))?;
-    drop(db);
+/// 单资源启动的共享实现：读取目标、校验、以系统方式启动并更新最近使用。
+/// 调用方负责持有 `data_operation`；本函数内部短暂获取数据库锁，绝不嵌套获取。
+pub(crate) fn launch_resource_inner(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    id: &str,
+) -> Result<String, String> {
+    let (kind, target): (String, String) = {
+        let db = state.db.lock().map_err(|_| "数据库不可用")?;
+        sql(
+            db.query_row("SELECT kind,target FROM resources WHERE id=?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            }),
+        )
+        .map_err(|_| "找不到这个启动项。")?
+    };
     validate_resource(&kind, &target)?;
     if kind == "web" || (kind == "app" && app_scan::apps_folder_id(&target).is_some()) {
         Command::new("explorer.exe")
@@ -974,8 +997,14 @@ pub fn launch_resource(app: tauri::AppHandle, state: State<'_, AppState>, id: St
     let opened_at = db::timestamp();
     let db = state.db.lock().map_err(|_| "数据库不可用")?;
     sql(db.execute("UPDATE resources SET last_opened_at=?1,usage_count=usage_count+1 WHERE id=?2", params![opened_at, id]))?;
-    let _ = tauri::Emitter::emit(&app, "lumo-resources-changed", ());
+    let _ = tauri::Emitter::emit(app, "lumo-resources-changed", ());
     Ok(opened_at)
+}
+
+#[tauri::command]
+pub fn launch_resource(app: tauri::AppHandle, state: State<'_, AppState>, id: String) -> Result<String, String> {
+    let _operation = state.data_operation.lock().map_err(|_| "数据操作状态不可用")?;
+    launch_resource_inner(&app, &state, &id)
 }
 
 #[tauri::command]
@@ -1014,7 +1043,7 @@ pub fn relocate_resource(
 #[tauri::command]
 pub fn search_all(state: State<'_, AppState>, query: String) -> Result<Vec<SearchResult>, String> {
     let db=state.db.lock().map_err(|_|"数据库不可用")?;
-    let mut result=crate::search::find_all(&db,&query)?;result.retain(|item|item.kind!="note");for (n,_) in crate::note_files::list(&data_root(&state)?)?{if format!("{} {}",n.title,n.content).to_lowercase().contains(&query.to_lowercase()){result.push(SearchResult{id:n.id,title:n.title,subtitle:crate::search::excerpt(&n.content,&query),kind:"note".into()});}}crate::search::rank(&mut result,&query);Ok(result)
+    let mut result=crate::search::find_all(&db,&query)?;result.retain(|item|item.kind!="note");let lowered=query.trim().to_lowercase();for (n,_) in crate::note_files::list(&data_root(&state)?)?{if format!("{} {}",n.title,n.content).to_lowercase().contains(&lowered){let level=if n.title.to_lowercase()==lowered{0}else if n.title.to_lowercase().starts_with(&lowered){1}else{2};result.push(SearchResult{id:n.id,title:n.title,subtitle:crate::search::excerpt(&n.content,&query),kind:"note".into(),level});}}crate::search::rank(&mut result,&query);Ok(result)
 }
 
 #[tauri::command]
@@ -1115,6 +1144,7 @@ pub fn import_scan_candidates(
 
 #[tauri::command]
 pub fn move_data_directory(
+    app: AppHandle,
     state: State<'_, AppState>,
     new_path: String,
 ) -> Result<BootstrapInfo, String> {
@@ -1122,7 +1152,12 @@ pub fn move_data_directory(
         .data_operation
         .lock()
         .map_err(|_| "数据操作状态不可用")?;
-    move_data_directory_inner(&state, &new_path)
+    let result = move_data_directory_inner(&state, &new_path);
+    if result.is_ok() {
+        // 数据目录迁移后重新协调开机自启动。
+        crate::desktop::schedule_autostart_coordinate(&app);
+    }
+    result
 }
 
 fn move_data_directory_inner(state: &AppState, new_path: &str) -> Result<BootstrapInfo, String> {
@@ -1247,6 +1282,8 @@ pub fn restore_default_data_directory(app: AppHandle, state: State<'_, AppState>
         }
     }
     crate::launcher::sync(&app);
+    // 默认数据目录切换后重新协调开机自启动。
+    crate::desktop::schedule_autostart_coordinate(&app);
     Ok(storage::bootstrap_info(&state.paths, &default))
 }
 

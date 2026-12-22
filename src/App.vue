@@ -20,6 +20,7 @@ import { listen } from '@tauri-apps/api/event';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { Update } from '@tauri-apps/plugin-updater';
+import { updateErrorMessage } from '@/lib/update-errors';
 import { exit } from '@tauri-apps/plugin-process';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
@@ -186,7 +187,7 @@ async function installDownloadedUpdate() {
     await store.flushPendingSaves();
     await update.install();
   } catch (error) {
-    store.notify(`安装更新失败：${String(error)}`);
+    store.notify(updateErrorMessage(error));
   } finally {
     installingUpdate.value = false;
   }
@@ -295,7 +296,9 @@ function keyboard(event: KeyboardEvent) {
   }
 }
 const search = ref('');
-const searchResults = ref<SearchResult[]>([]);
+// 主窗口顶部搜索仅覆盖内容与启动项（应用组固定在快捷面板/应用库中管理）。
+type HeaderSearchResult = SearchResult & { kind: 'note' | 'sticky' | 'countdown' | 'resource' };
+const searchResults = ref<HeaderSearchResult[]>([]);
 const searchOpen = ref(false);
 const searchLoading = ref(false);
 let searchVersion = 0;
@@ -399,7 +402,11 @@ watch(search, (value) => {
   searchTimer = setTimeout(async () => {
     try {
       const results = await api.search(query);
-      if (version === searchVersion) searchResults.value = results;
+      if (version === searchVersion)
+        // 主窗口顶部搜索聚焦内容与启动项；应用组在应用库与快捷面板中管理，不在此展示。
+        searchResults.value = results.filter(
+          (result): result is HeaderSearchResult => result.kind !== 'launch_set',
+        );
     } catch (e) {
       if (version === searchVersion) store.notify(`搜索失败：${String(e)}`);
     } finally {
@@ -436,7 +443,13 @@ async function openResult(result: SearchResult) {
     store.notify('内容尚未保存，请检查后重试');
     return;
   }
-  store.searchTarget = { kind: result.kind, id: result.id };
+  store.searchTarget =
+    result.kind === 'note' ||
+    result.kind === 'sticky' ||
+    result.kind === 'countdown' ||
+    result.kind === 'resource'
+      ? { kind: result.kind, id: result.id }
+      : null;
   page.value =
     result.kind === 'note'
       ? 'notes'
@@ -561,6 +574,25 @@ onMounted(async () => {
       /* Best-effort platform operation; no state change on failure. */
     }
   });
+  extraListeners.push(
+    await listen('lumo-launch-sets-changed', async () => {
+      try {
+        await store.reloadLaunchSets();
+      } catch {
+        /* Best-effort platform operation; no state change on failure. */
+      }
+    }),
+  );
+  extraListeners.push(
+    await listen<string>('lumo-autostart-error', ({ payload }) =>
+      store.notify(`开机自启动状态协调失败：${payload}`),
+    ),
+  );
+  extraListeners.push(
+    await listen<string>('lumo-launch-sets-autostart-result', ({ payload }) =>
+      store.notify(`应用组开机启动：${payload}`),
+    ),
+  );
   removeNavigationListener = await listen<{ page: PageId; id: string | null }>(
     'lumo-navigate',
     async ({ payload }) => {

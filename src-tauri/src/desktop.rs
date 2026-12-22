@@ -41,6 +41,77 @@ pub fn autostart(enabled:bool)->Result<(),String>{
 }
 #[cfg(not(windows))]
 pub fn autostart(_enabled:bool)->Result<(),String>{Err("此平台尚不支持开机启动".into())}
+
+/// 统一的注册状态计算：Lumo 自身自启动或任一应用组自启动都会注册同一个 Run 项。
+pub fn desired_autostart(product: bool, any_set: bool) -> bool { product || any_set }
+
+fn expected_run_command() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(format!("\"{}\" --autostart", exe.display()))
+}
+
+#[cfg(windows)]
+fn current_run_value() -> Result<Option<String>, String> {
+    use winreg::{enums::*, RegKey};
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .map_err(|e| e.to_string())?;
+    match key.get_value("Lumo-Hub") {
+        Ok(value) => Ok(Some(value)),
+        Err(ref error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// 把应用自己的 Run 项协调到期望状态：已一致时不动；漂移或旧格式时重写；不再需要时移除。
+/// 仅操作 Lumo-Hub 自己的 Run 值，可重复调用以在启动、恢复等场景重试协调。
+pub fn apply_autostart_state(desired: bool) -> Result<(), String> {
+    if !desired {
+        return autostart(false);
+    }
+    #[cfg(windows)]
+    {
+        let expected = expected_run_command()?;
+        if current_run_value()?.as_deref() == Some(expected.as_str()) {
+            return Ok(());
+        }
+        autostart(true)
+    }
+    #[cfg(not(windows))]
+    {
+        autostart(true)
+    }
+}
+
+/// 依据 Lumo 设置与应用组开关计算期望状态并协调注册表；各锁独立短暂持有，不与 data_operation 嵌套。
+pub fn coordinate_autostart(state: &AppState) -> Result<(), String> {
+    let product = {
+        state
+            .settings
+            .lock()
+            .map_err(|_| "设置状态不可用")?
+            .product
+            .autostart
+    };
+    let any_set = {
+        let conn = state.db.lock().map_err(|_| "数据库不可用")?;
+        crate::launch_sets::any_set_autostart(&conn)
+    };
+    apply_autostart_state(desired_autostart(product, any_set))
+}
+
+/// 延迟协调自启动（在持锁命令返回、数据库连接切换完成后执行），失败通过事件暴露给界面。
+pub fn schedule_autostart_coordinate(app: &tauri::AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(state) = app.try_state::<AppState>() {
+            if let Err(error) = coordinate_autostart(&state) {
+                eprintln!("开机自启动状态协调失败：{error}");
+                let _ = app.emit("lumo-autostart-error", error);
+            }
+        }
+    });
+}
 pub fn setup(app:&tauri::AppHandle)->Result<(),String>{
     use tauri::{menu::{Menu,MenuItem},tray::{TrayIconBuilder,TrayIconEvent,MouseButton,MouseButtonState}};
     if is_autostart_launch() {
@@ -97,4 +168,63 @@ pub fn close_main(app:tauri::AppHandle,state:State<'_,AppState>)->Result<(),Stri
 pub fn export_markdown(state:State<'_,AppState>,id:String,path:String)->Result<(),String>{
     if std::path::Path::new(&path).extension().is_none_or(|e|!e.eq_ignore_ascii_case("md")){return Err("请选择 Markdown 文件".into())}
     let root=state.data_dir.lock().map_err(|_|"目录不可用")?.clone();let source=crate::note_files::find_path(&root,&id)?;let bytes=std::fs::read(source).map_err(|e|e.to_string())?;crate::note_files::atomic(std::path::Path::new(&path),&bytes)
+}
+
+#[cfg(test)]
+mod autostart_tests {
+    use super::*;
+
+    #[test]
+    fn desired_state_or_combines_product_and_sets() {
+        assert!(!desired_autostart(false, false));
+        assert!(desired_autostart(true, false));
+        assert!(desired_autostart(false, true));
+        assert!(desired_autostart(true, true));
+    }
+}
+
+#[cfg(all(windows, test))]
+mod autostart_registry_tests {
+    use super::*;
+    use winreg::{enums::*, RegKey};
+
+    fn set_raw(value: Option<&str>) {
+        let (key, _) = RegKey::predef(HKEY_CURRENT_USER)
+            .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+            .unwrap();
+        match value {
+            Some(value) => key.set_value("Lumo-Hub", &value).unwrap(),
+            None => {
+                let _ = key.delete_value("Lumo-Hub");
+            }
+        }
+    }
+
+    /// 修改注册表前记录原值，测试结束后恢复，不影响开发机的自启动配置。
+    #[test]
+    fn apply_autostart_state_is_idempotent_and_reversible() {
+        let original = current_run_value().unwrap();
+        let result = std::panic::catch_unwind(|| {
+            apply_autostart_state(true).unwrap();
+            assert_eq!(
+                current_run_value().unwrap().as_deref(),
+                Some(expected_run_command().unwrap().as_str())
+            );
+            // 已一致时重复协调不产生变化。
+            apply_autostart_state(true).unwrap();
+            assert_eq!(
+                current_run_value().unwrap().as_deref(),
+                Some(expected_run_command().unwrap().as_str())
+            );
+            apply_autostart_state(false).unwrap();
+            assert_eq!(current_run_value().unwrap(), None);
+        });
+        match original.as_deref() {
+            Some(value) => set_raw(Some(value)),
+            None => set_raw(None),
+        }
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
 }

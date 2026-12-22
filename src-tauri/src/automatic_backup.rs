@@ -20,7 +20,22 @@ fn files(root: &std::path::Path) -> Vec<PathBuf> {
     paths
 }
 
-pub fn run(state: &AppState, force: bool) -> Result<Option<String>, String> {
+fn persist_error(root: &std::path::Path, error: Option<&str>) -> std::io::Result<()> {
+    let directory = root.join("backups");
+    let path = directory.join("last-error.txt");
+    match error {
+        Some(message) => {
+            fs::create_dir_all(directory)?;
+            fs::write(path, message)
+        }
+        None => match fs::remove_file(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    }
+}
+
+fn run_inner(state: &AppState, force: bool) -> Result<Option<String>, String> {
     let _op = state.data_operation.lock().map_err(|_| "数据操作不可用")?;
     if state
         .recovery_error
@@ -68,8 +83,47 @@ pub fn run(state: &AppState, force: bool) -> Result<Option<String>, String> {
     {
         fs::remove_file(path).map_err(|e| format!("备份成功，但清理旧自动备份失败：{e}"))?;
     }
-    *state.backup_error.lock().map_err(|_| "状态不可用")? = None;
     Ok(Some(destination.to_string_lossy().into_owned()))
+}
+
+// Persist the latest failure independently of the backup archive. A skipped run
+// must not erase an earlier failure; only a completed backup clears it.
+pub fn run(state: &AppState, force: bool) -> Result<Option<String>, String> {
+    let result = run_inner(state, force);
+    let status = match &result {
+        Ok(None) => return result,
+        Ok(Some(_)) => None,
+        Err(error) => Some(error.clone()),
+    };
+    if let Ok(mut current) = state.backup_error.lock() {
+        *current = status.clone();
+    }
+    let recovery_blocked = state.recovery_error.lock().map(|error| error.is_some()).unwrap_or(true);
+    if let Ok(root) = state.data_dir.lock() {
+        if !recovery_blocked && root.is_dir() {
+            if let Err(error) = persist_error(&root, status.as_deref()) {
+            eprintln!("无法保存自动备份状态：{error}");
+            }
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_error_is_preserved_until_cleared() {
+        let root = std::env::temp_dir().join(format!("lumo-backup-status-{}", uuid::Uuid::new_v4()));
+        persist_error(&root, Some("备份失败")).unwrap();
+        assert_eq!(fs::read_to_string(root.join("backups/last-error.txt")).unwrap(), "备份失败");
+        assert!(files(&root).is_empty());
+        persist_error(&root, None).unwrap();
+        assert!(!root.join("backups/last-error.txt").exists());
+        persist_error(&root, None).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[tauri::command]
@@ -87,17 +141,13 @@ pub fn auto_backup_status(state: State<'_, AppState>) -> Result<serde_json::Valu
         .and_then(|p| fs::metadata(p).ok())
         .and_then(|m| m.modified().ok())
         .map(|t| DateTime::<Utc>::from(t).to_rfc3339());
-    Ok(
-        serde_json::json!({"last_backup":last,"count":paths.len(),"directory":root.join("backups").to_string_lossy(),"error":state.backup_error.lock().map_err(|_|"状态不可用")?.clone()}),
-    )
+    let error = state.backup_error.lock().map_err(|_| "状态不可用")?.clone()
+        .or_else(|| fs::read_to_string(root.join("backups").join("last-error.txt")).ok());
+    Ok(serde_json::json!({"last_backup":last,"count":paths.len(),"directory":root.join("backups").to_string_lossy(),"error":error}))
 }
 pub fn start(app: tauri::AppHandle) {
     std::thread::spawn(move || loop {
-        if let Err(error) = run(&app.state::<AppState>(), false) {
-            if let Ok(mut status) = app.state::<AppState>().backup_error.lock() {
-                *status = Some(error);
-            }
-        }
+        let _ = run(&app.state::<AppState>(), false);
         std::thread::sleep(Duration::from_secs(60));
     });
 }

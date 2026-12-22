@@ -7,6 +7,7 @@ import { LogicalSize, PhysicalPosition } from '@tauri-apps/api/dpi';
 import { ask, open } from '@tauri-apps/plugin-dialog';
 import {
   AppWindow,
+  Check,
   ChevronDown,
   ChevronUp,
   Ellipsis,
@@ -63,6 +64,65 @@ let geometryTimer: ReturnType<typeof setTimeout> | undefined;
 const lastGeometry = { x: 0, y: 0, width: 0, height: 0 };
 
 const searchOpen = ref(false);
+// 批量管理：选择条目并移动到其他卡片；期间禁用拖动排序，避免误操作。
+const batchMode = ref(false);
+const selectedItems = ref<string[]>([]);
+const moving = ref(false);
+const selectedSet = computed(() => new Set(selectedItems.value));
+const allSelected = computed(
+  () =>
+    filteredItems.value.length > 0 &&
+    filteredItems.value.every((item) => selectedSet.value.has(item.id)),
+);
+function toggleBatchMode() {
+  batchMode.value = !batchMode.value;
+  selectedItems.value = [];
+}
+function toggleSelect(id: string) {
+  selectedItems.value = selectedItems.value.includes(id)
+    ? selectedItems.value.filter((value) => value !== id)
+    : [...selectedItems.value, id];
+}
+function toggleSelectAll() {
+  const ids = filteredItems.value.map((item) => item.id);
+  selectedItems.value = allSelected.value
+    ? selectedItems.value.filter((id) => !ids.includes(id))
+    : [...new Set([...selectedItems.value, ...ids])];
+}
+async function batchMoveTo(destinationId: string) {
+  if (moving.value || !selectedItems.value.length) return;
+  moving.value = true;
+  try {
+    await api.moveDesktopCardItems(cardId, selectedItems.value, destinationId);
+    selectedItems.value = [];
+    batchMode.value = false;
+    await loadCard();
+  } catch (e) {
+    error.value = `批量移动失败：${String(e)}`;
+  } finally {
+    moving.value = false;
+  }
+}
+// 排序只改变卡片内顺序；添加时间使用条目创建时间（加入卡片时生成，可靠）。
+const kindRank = (kind: string) =>
+  kind === 'app' ? 0 : kind === 'web' ? 1 : kind === 'file' ? 2 : 3;
+async function sortItemsBy(field: 'name' | 'kind' | 'created') {
+  const compare = (a: DesktopCardItem, b: DesktopCardItem) => {
+    if (field === 'kind')
+      return kindRank(a.kind) - kindRank(b.kind) || a.name.localeCompare(b.name, 'zh-CN');
+    if (field === 'created') return a.created_at.localeCompare(b.created_at);
+    return a.name.localeCompare(b.name, 'zh-CN');
+  };
+  try {
+    await api.reorderDesktopCardItems(
+      cardId,
+      [...(card.value?.items ?? [])].sort(compare).map((item) => item.id),
+    );
+    await loadCard();
+  } catch (e) {
+    error.value = `排序失败：${String(e)}`;
+  }
+}
 const openContextMenu = ref<string | null>(null);
 let menuWindowSize: { width: number; height: number } | null = null;
 let menuTransition = Promise.resolve();
@@ -254,6 +314,7 @@ function scheduleCollapse() {
       renameOpen.value ||
       deleteOpen.value ||
       searchOpen.value ||
+      batchMode.value ||
       dropHint.value ||
       document.querySelector('[data-state="open"][role="menu"]')
     ) {
@@ -391,7 +452,7 @@ let itemPointer: {
   offsetY: number;
 } | null = null;
 function startItemPress(item: DesktopCardItem, event: PointerEvent) {
-  if (event.button !== 0 || searchQuery.value.trim()) return;
+  if (event.button !== 0 || searchQuery.value.trim() || batchMode.value) return;
   const element = event.currentTarget as HTMLElement;
   itemPointer = {
     id: item.id,
@@ -627,7 +688,7 @@ async function toggleSearch() {
   searchOpen.value = true;
   await setInteractive(true);
   await nextTick();
-  (searchInput.value?.$el as HTMLInputElement | undefined)?.focus();
+  (searchInput.value as unknown as { focus: () => void } | null)?.focus();
 }
 
 function closeSearch() {
@@ -643,7 +704,7 @@ async function startRename() {
   renameOpen.value = true;
   await setInteractive(true);
   await nextTick();
-  (renameInput.value?.$el as HTMLInputElement | undefined)?.focus();
+  (renameInput.value as unknown as { focus: () => void } | null)?.focus();
 }
 
 async function confirmRename() {
@@ -900,6 +961,16 @@ onUnmounted(() => {
                   /></Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" class="w-44">
+                  <DropdownMenuItem @click="toggleBatchMode"
+                    ><Check data-icon="inline-start" />{{
+                      batchMode ? '退出批量管理' : '批量管理条目'
+                    }}</DropdownMenuItem
+                  >
+                  <DropdownMenuItem @click="sortItemsBy('name')">按名称排序</DropdownMenuItem>
+                  <DropdownMenuItem @click="sortItemsBy('kind')">按类型排序</DropdownMenuItem>
+                  <DropdownMenuItem @click="sortItemsBy('created')"
+                    >按添加时间排序</DropdownMenuItem
+                  >
                   <DropdownMenuItem @click="startRename"
                     ><Pencil data-icon="inline-start" />重命名卡片</DropdownMenuItem
                   >
@@ -922,6 +993,34 @@ onUnmounted(() => {
               </DropdownMenu>
             </template>
           </header>
+          <div
+            v-if="batchMode && !collapsed"
+            class="flex shrink-0 flex-wrap items-center gap-2 border-b border-border/60 px-3 py-1.5 text-xs"
+          >
+            <span>已选 {{ selectedItems.length }} / {{ card.items.length }} 项</span>
+            <Button variant="ghost" size="sm" @click="toggleSelectAll">{{
+              allSelected ? '取消全选' : '全选'
+            }}</Button>
+            <DropdownMenu v-if="destinations.length">
+              <DropdownMenuTrigger as-child
+                ><Button variant="outline" size="sm" :disabled="!selectedItems.length || moving"
+                  >移动到其他卡片</Button
+                ></DropdownMenuTrigger
+              >
+              <DropdownMenuContent>
+                <DropdownMenuItem
+                  v-for="destination in destinations"
+                  :key="destination.id"
+                  :disabled="moving"
+                  @click="batchMoveTo(destination.id)"
+                  >{{ destination.title }}</DropdownMenuItem
+                >
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <Button class="ml-auto" variant="secondary" size="sm" @click="toggleBatchMode"
+              >完成</Button
+            >
+          </div>
           <div v-show="!collapsed" class="min-h-0 flex-1 overflow-hidden p-2.5">
             <div
               v-if="!card.items.length"
@@ -968,17 +1067,33 @@ onUnmounted(() => {
                             ? 'border-r-2 border-r-primary'
                             : 'border-l-2 border-l-primary'
                           : '',
+                        batchMode && selectedSet.has(item.id)
+                          ? 'border-primary bg-primary/10 ring-1 ring-primary'
+                          : '',
                       ]"
                       :data-card-item="item.id"
+                      :aria-pressed="batchMode ? selectedSet.has(item.id) : undefined"
                       @pointerdown="startItemPress(item, $event)"
-                      @dblclick="openItem(item)"
+                      @click="batchMode && toggleSelect(item.id)"
+                      @dblclick="!batchMode && openItem(item)"
                       @dragstart.prevent
                     >
+                      <span
+                        v-if="batchMode"
+                        class="absolute left-1 top-1 z-10 flex size-4 items-center justify-center rounded-full border"
+                        :class="
+                          selectedSet.has(item.id)
+                            ? 'border-primary bg-primary text-primary-foreground'
+                            : 'border-border bg-background'
+                        "
+                        aria-hidden="true"
+                        ><Check v-if="selectedSet.has(item.id)" class="size-3"
+                      /></span>
                       <button
                         class="flex min-w-0 w-full items-center gap-1"
                         :class="itemView === 'list' ? 'flex-row text-left' : 'flex-col'"
                         :aria-label="item.name"
-                        @keydown.enter.prevent="openItem(item)"
+                        @keydown.enter.prevent="!batchMode && openItem(item)"
                       >
                         <img
                           v-if="item.icon_data"
@@ -1009,7 +1124,15 @@ onUnmounted(() => {
                           :title="item.name"
                           >{{ item.name }}</span
                         >
-                        <span v-if="item.missing" class="text-xs text-destructive">文件不存在</span>
+                        <span v-if="item.missing" class="text-xs text-destructive"
+                          >已失效 · 文件不存在</span
+                        >
+                        <span
+                          v-else-if="item.unresolved"
+                          class="text-xs text-amber-600 dark:text-amber-400"
+                          title="快捷方式存在，但无法解析出目标文件，请确认后重新定位或移除"
+                          >无法确认</span
+                        >
                         <span
                           v-if="item.recovery_state === 'conflict'"
                           class="text-xs text-destructive"
@@ -1022,12 +1145,22 @@ onUnmounted(() => {
                         >
                       </button>
                       <div
-                        v-if="item.missing && !item.managed"
+                        v-if="(item.missing || item.unresolved) && item.can_relocate"
                         class="flex flex-wrap justify-center gap-1 text-xs text-primary"
                       >
-                        <button @click="relocateItem(item, false)" @dblclick.stop>选择文件</button>
-                        <button @click="relocateItem(item, true)" @dblclick.stop>选择文件夹</button>
+                        <button @click="relocateItem(item, false)" @dblclick.stop>
+                          重新选择文件
+                        </button>
+                        <button @click="relocateItem(item, true)" @dblclick.stop>
+                          重新选择文件夹
+                        </button>
                       </div>
+                      <p
+                        v-else-if="(item.missing || item.unresolved) && !item.can_relocate"
+                        class="text-center text-xs text-muted-foreground"
+                      >
+                        卡片管理的条目请移除后重新添加
+                      </p>
                     </div>
                   </ContextMenuTrigger>
                   <ContextMenuContent class="max-h-none overflow-visible">
@@ -1109,7 +1242,7 @@ onUnmounted(() => {
     <ConfirmDialog
       v-model:open="deleteOpen"
       title="删除桌面卡片"
-      :description="`将删除桌面卡片「${card?.title ?? ''}」；卡片快捷方式会被删除，目标文件不受影响；旧版移入的文件会移回原桌面位置，如有同名文件请先重命名。`"
+      :description="`将删除桌面卡片「${card?.title ?? ''}」；有效的卡片快捷方式会移回桌面，失效的快捷方式会被清理，目标文件不受影响。旧版移入的文件会移回桌面，如有同名文件请先重命名。`"
       confirm-text="删除"
       destructive
       @confirm="removeCard"

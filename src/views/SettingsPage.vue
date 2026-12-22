@@ -11,6 +11,14 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Field, FieldGroup, FieldLabel, FieldDescription } from '@/components/ui/field';
 import { nextTick, ref, watch } from 'vue';
 import {
@@ -38,7 +46,7 @@ import { Button } from '@/components/ui/button';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Card, CardContent } from '@/components/ui/card';
 import { useWorkspaceStore } from '@/stores/workspace';
-import type { AppSettings } from '@/lib/types';
+import type { AppSettings, BackupInspection } from '@/lib/types';
 import { api } from '@/lib/api';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -348,6 +356,13 @@ async function createBackup() {
     busy.value = false;
   }
 }
+// 恢复流程：选择文件后先做只读预检，展示可证实的覆盖范围，确认后再执行恢复。
+const precheckOpen = ref(false);
+const prechecking = ref(false);
+const precheckError = ref('');
+const precheckSource = ref('');
+const inspection = ref<BackupInspection | null>(null);
+const restoring = ref(false);
 async function restoreBackup() {
   const path = await open({
     defaultPath: `${store.bootstrap.data_dir}/backups`,
@@ -355,16 +370,32 @@ async function restoreBackup() {
     filters: [{ name: 'Lumo-Hub 备份', extensions: ['lumo'] }],
   });
   if (typeof path !== 'string') return;
-  if (
-    !(await askConfirmation(
-      '恢复备份会替换当前笔记、便签、倒数日、应用库数据和外观设置。恢复前会自动创建当前数据备份。确认继续？',
-    ))
-  )
-    return;
-  busy.value = true;
+  precheckSource.value = path;
+  inspection.value = null;
+  precheckError.value = '';
+  precheckOpen.value = true;
+  prechecking.value = true;
+  try {
+    inspection.value = await api.inspectBackup(path);
+  } catch (e) {
+    precheckError.value = String(e);
+  } finally {
+    prechecking.value = false;
+  }
+}
+function formatBytes(size: number) {
+  if (size >= 1024 * 1024) return `${(size / 1024 / 1024).toFixed(1)} MB`;
+  if (size >= 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${size} B`;
+}
+async function confirmRestore() {
+  if (restoring.value || !inspection.value) return;
+  restoring.value = true;
   try {
     await store.flushPendingSaves();
-    await api.restoreBackup(path);
+    // 恢复前会重新校验文件并自动创建保护性备份；失败时恢复不执行。
+    await api.restoreBackup(precheckSource.value);
+    precheckOpen.value = false;
     const current = await api.bootstrap();
     store.bootstrap = current.bootstrap;
     store.settings = current.settings;
@@ -373,7 +404,7 @@ async function restoreBackup() {
   } catch (e) {
     store.notify(`恢复失败：${String(e)}`);
   } finally {
-    busy.value = false;
+    restoring.value = false;
   }
 }
 </script>
@@ -668,7 +699,7 @@ async function restoreBackup() {
                     >启用桌面卡片</FieldLabel
                   >
                   <FieldDescription
-                    >拖入的文件会移入桌面旁的专属文件夹，移除时移回；备份不含这些文件，关闭仅隐藏卡片。</FieldDescription
+                    >拖入文件或文件夹会创建快捷方式，原文件保留；拖入已有快捷方式时可选择是否删除原快捷方式。备份不包含卡片外部文件，关闭仅隐藏卡片。</FieldDescription
                   >
                 </div>
                 <div class="flex shrink-0 flex-col items-end gap-2">
@@ -914,4 +945,65 @@ async function restoreBackup() {
       </ScrollArea>
     </Card>
   </div>
+  <Dialog
+    :open="precheckOpen"
+    @update:open="
+      (value) => {
+        if (!value && !restoring) precheckOpen = false;
+      }
+    "
+  >
+    <DialogContent class="flex max-h-[85dvh] flex-col sm:max-w-xl">
+      <DialogHeader>
+        <DialogTitle>确认恢复这份备份？</DialogTitle>
+        <DialogDescription>
+          以下是预检从备份清单中证实的内容；预检不承诺发现所有损坏，恢复时会再次完整校验。
+        </DialogDescription>
+      </DialogHeader>
+      <div class="min-h-0 flex-1 overflow-y-auto text-sm">
+        <p v-if="prechecking" class="py-6 text-center text-muted-foreground" role="status">
+          正在检查备份文件…
+        </p>
+        <p v-else-if="precheckError" class="text-destructive" role="alert">
+          该备份无法恢复：{{ precheckError }}
+        </p>
+        <div v-else-if="inspection" class="flex flex-col gap-3">
+          <p class="text-muted-foreground">
+            创建时间：{{
+              inspection.created_at
+                ? new Date(inspection.created_at).toLocaleString('zh-CN')
+                : '未知'
+            }}
+            · 来源版本：{{ inspection.app_version ?? '未知' }} · {{ inspection.file_count }} 个文件
+            ·
+            {{ formatBytes(inspection.total_size) }}
+          </p>
+          <div>
+            <p class="mb-1 font-medium">恢复将替换的内容</p>
+            <ul class="list-disc pl-5 text-muted-foreground">
+              <li v-for="category in inspection.categories" :key="category">{{ category }}</li>
+            </ul>
+          </div>
+          <div>
+            <p class="mb-1 font-medium">通过的检查</p>
+            <ul class="list-disc pl-5 text-muted-foreground">
+              <li v-for="check in inspection.checks_passed" :key="check">{{ check }}</li>
+            </ul>
+          </div>
+          <p class="text-xs text-muted-foreground">
+            恢复不会包含备份范围之外的桌面卡片外部文件；恢复开始前会先创建当前数据的保护性备份，保护性备份失败时恢复不会执行，现有数据保持不变。
+          </p>
+        </div>
+      </div>
+      <DialogFooter class="shrink-0">
+        <Button variant="outline" :disabled="restoring" @click="precheckOpen = false">取消</Button>
+        <Button
+          variant="danger"
+          :disabled="prechecking || !inspection || restoring"
+          @click="confirmRestore"
+          >{{ restoring ? '正在恢复…' : '确认恢复' }}</Button
+        >
+      </DialogFooter>
+    </DialogContent>
+  </Dialog>
 </template>

@@ -8,9 +8,14 @@ export interface DesktopCardItem {
   kind: ResourceKind;
   icon_data: string | null;
   missing: boolean;
+  /** 快捷方式存在但无法解析出目标：无法确认，与失效区分。 */
+  unresolved: boolean;
   managed: boolean;
+  can_relocate: boolean;
   recovery_state: 'reference' | 'stored' | 'interrupted' | 'conflict' | 'missing';
   original_path: string | null;
+  /** 条目加入卡片的时间，可用于排序。 */
+  created_at: string;
 }
 
 export type DesktopCardOpacity = 'frosted' | 'translucent' | 'solid';
@@ -84,6 +89,53 @@ export interface ResourceGroup {
   id: string;
   name: string;
   sort_order: number;
+}
+
+export interface LaunchSetItem {
+  id: string;
+  set_id: string;
+  resource_id: string | null;
+  name_snapshot: string;
+  sort_order: number;
+  enabled: boolean;
+  /** 当前资源名称；为 null 表示成员已失效（资源被移除）。 */
+  resource_name: string | null;
+  resource_kind: ResourceKind | null;
+}
+
+export interface LaunchSet {
+  id: string;
+  name: string;
+  icon_path: string | null;
+  icon_data: string | null;
+  description: string;
+  is_favorite: boolean;
+  autostart: boolean;
+  created_at: string;
+  updated_at: string;
+  items: LaunchSetItem[];
+}
+
+export interface LaunchSetItemInput {
+  resource_id: string | null;
+  name_snapshot?: string;
+  enabled?: boolean;
+}
+
+export interface LaunchSetInput {
+  name: string;
+  description?: string;
+  is_favorite?: boolean;
+  autostart?: boolean;
+  items?: LaunchSetItemInput[];
+  /** 三态：undefined = 保留现有图标，null = 清除自定义图标，字符串 = 替换为 PNG data URL。 */
+  icon_data?: string | null;
+}
+
+export interface LaunchSetLaunchResult {
+  total: number;
+  launched: string[];
+  failed: { name: string; error: string }[];
 }
 
 export interface ScanCandidate {
@@ -177,7 +229,7 @@ export interface SearchResult {
   id: string;
   title: string;
   subtitle: string;
-  kind: 'note' | 'sticky' | 'countdown' | 'resource';
+  kind: 'note' | 'sticky' | 'countdown' | 'resource' | 'launch_set';
 }
 
 export interface TrashItem {
@@ -192,6 +244,15 @@ export interface BackupStatus {
   count: number;
   directory: string;
   error: string | null;
+}
+
+export interface BackupInspection {
+  created_at: string | null;
+  app_version: string | null;
+  categories: string[];
+  file_count: number;
+  total_size: number;
+  checks_passed: string[];
 }
 
 export interface LaunchOptions {

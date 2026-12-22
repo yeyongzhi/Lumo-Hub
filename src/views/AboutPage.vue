@@ -7,6 +7,7 @@ import { getVersion } from '@tauri-apps/api/app';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { Update } from '@tauri-apps/plugin-updater';
+import { updateErrorMessage } from '@/lib/update-errors';
 import { Download, RefreshCw, ShieldCheck, ExternalLink, ScrollText, Copy } from '@lucide/vue';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -147,7 +148,7 @@ async function installUpdate() {
     });
     await relaunch();
   } catch (error) {
-    status.value = `安装更新失败：${String(error)}`;
+    status.value = updateErrorMessage(error);
   } finally {
     installing.value = false;
   }
